@@ -5,6 +5,8 @@ Each release on GitHub gets its notes from the section with its version number.
 ## 0.20.0
 
 - New: the app checks for mod and app updates by itself every half hour, and when you come back to its window. This happens in the background without pop-ups. You can turn it off in **Settings**.
+- New: **Add from PC** installs a mod you already downloaded, from a packed file, loose mod files or a folder. You can disable, update, roll back and uninstall it like any other mod.
+- New: opens `.7z`, `.rar`, `.tar.zst` and other packed files as well as `.zip`, for mods from GitHub too.
 - Fixed: mods went into `mods`, `plugins` and `scripts` in the main folder for Larp launchers (LarpCity and Larp More Better) instead of the ones inside `bin`, even when the mod came with its own copies of those folders. Loader files now go in `bin` too.
 - If the app already put mods in the wrong folders, it offers to move them the next time you open it. Your settings files and disabled mods are kept as they are.
 - Fixed: **Check for updates** now notices when a mod's files were deleted. You can reinstall the mod or take it off your list. If you only moved the files, the app follows them.

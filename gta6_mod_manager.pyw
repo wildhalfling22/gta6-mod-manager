@@ -10,11 +10,13 @@ from 60 checks an hour to 5,000.
 import difflib
 import fnmatch
 import getpass
+import gzip
 import hashlib
 import html
 import io
 import json
 import logging
+import lzma
 import os
 import platform
 import queue
@@ -34,7 +36,7 @@ import webbrowser
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 APP = "GTA 6 Mod Manager"
@@ -152,6 +154,28 @@ def parse_repo(text):
                 and re.fullmatch(r"[A-Za-z0-9._-]+", name) and name not in (".", "..")):
             return f"{owner}/{name}"
     raise AppError("That isn't a GitHub repo. Use owner/name or paste the repo's link.")
+
+
+LOCAL = "This PC"       # stands in for the owner of mods added from a file. No GitHub name has a space.
+
+
+def is_local(repo):
+    return repo.startswith(LOCAL + "/")
+
+
+def title_of(repo):
+    """What to call a mod in messages."""
+    return repo[len(LOCAL) + 1:] if is_local(repo) else repo
+
+
+def local_name(paths):
+    """(name, version or "") for a mod, going by its file names."""
+    first = min(paths, key=lambda p: ({".asi": 0, ".dll": 1}.get(p.suffix.lower(), 2), p.name.lower()))
+    name = first.name if first.is_dir() else re.sub(
+        r"\.(asi|so|dll|luau?)$", "", PACKED_RE.sub("", first.name), flags=re.I)
+    version = re.search(r"(?<![A-Za-z0-9])v?\d+(\.\d+)+|(?<![A-Za-z0-9])v\d+(?![A-Za-z0-9])", name, re.I)
+    short = name[:version.start()].strip(" ._-([") if version else name
+    return re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", short or name).strip()[:60] or "Mod", version[0] if version else ""
 
 
 TOKEN = {"saved": "", "rejected": False}    # held in memory while the app runs
@@ -321,6 +345,8 @@ def score_asset(name):
     score = 1
     if n.endswith((".zip", ".asi", ".luau", ".lua") + (() if WINDOWS else (".tar.gz", ".tgz", ".tar.xz", ".so"))):
         score += 2
+    elif n.endswith((".7z", ".rar")):
+        score += 1
     if re.search(r"(?<![a-z])(win(dows)?|linux)(?![a-z])", n):      # on Linux both can be right, so ask
         score += 1
     return score
@@ -481,6 +507,88 @@ def safe_rel(name):
     return PurePosixPath(*parts) if parts else None
 
 
+PACKED_RE = re.compile(r"\.(part\d+\.rar|(7z|zip|rar)\.\d{3}|zipx?|7z|rar|tar|tgz|tbz2?|txz|tzst|"
+                       r"(tar\.)?(gz|bz2|xz|zst|lzma)|lzh|lha|arj|cab)$", re.I)
+
+
+def is_packed(name):
+    return bool(PACKED_RE.search(name))
+
+
+def first_part(paths):
+    """The file to open when an archive comes in several parts, else None."""
+    def base(p):
+        return re.sub(r"\.(part\d+\.rar|\d{3}|r\d\d|rar)$", "", p.name, flags=re.I).lower()
+    if len({(p.parent, base(p)) for p in paths}) != 1 or \
+            not all(re.search(r"\.(rar|r\d\d|\d{3})$", p.name, re.I) for p in paths):
+        return None
+    beside = [p for p in paths[0].parent.iterdir() if p.is_file() and base(p) == base(paths[0])]
+    return next((p for p in sorted(beside, key=lambda p: p.name.lower())
+                 if re.search(r"\.(part0*1\.rar|0*1)$", p.name, re.I)), None) or next(
+        (p for p in beside if re.search(r"(?<!\d)\.rar$", p.name, re.I)), None)
+
+
+def seven_zip():
+    """7-Zip opens what Python can't. It comes with the app, so only running from source needs it installed."""
+    name = "7z.exe" if WINDOWS else "7zzs"
+    places = [Path(getattr(sys, "_MEIPASS", PROGRAM.parent / "build")) / "7zip" / name]
+    if WINDOWS:
+        places += [Path(os.environ[x]) / "7-Zip/7z.exe" for x in ("ProgramFiles", "ProgramFiles(x86)")
+                   if os.environ.get(x)]
+    return next((str(p) for p in places if p.is_file()), None) or shutil.which("7zz") or shutil.which("7z")
+
+
+def run_seven_zip(*args):
+    tool = seven_zip()
+    if not tool:
+        raise AppError("Opening this kind of file needs 7-Zip. Install it from 7-zip.org, or unpack the file "
+                       "yourself and add the folder with Add from PC.")
+    try:
+        # An empty-looking password makes it fail on locked files rather than wait for one.
+        p = subprocess.run([tool, *args[:1], "-p-", "-sccUTF-8", "-y", *args[1:]], stdin=subprocess.DEVNULL,
+                           capture_output=True, env=outside_env(),
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError as e:
+        raise AppError(f"Couldn't start 7-Zip: {e.strerror or e}") from None
+    out = p.stdout.decode("utf-8", "replace")
+    if p.returncode:
+        text = out + p.stderr.decode("utf-8", "replace")
+        errors = re.findall(r"^ERROR: (.+)", text, re.M)
+        if errors and all(e.startswith("Dangerous link") for e in errors):
+            return out      # it left out links to other places, which aren't wanted anyway
+        LOG.info("7-Zip gave code %s", p.returncode)
+        if re.search("wrong password|encrypted archive|enter password", text, re.I):
+            raise AppError("The archive is password-protected. Unpack it yourself, then add the folder "
+                           "with Add from PC.")
+        if re.search("missing volume", text, re.I):
+            raise AppError("Part of this archive is missing. Put all its parts in one folder, then try again.")
+        raise AppError("The archive is damaged or isn't complete.")
+    return out
+
+
+def unpack_other(archive, dest):
+    """Extract with 7-Zip into a folder of its own, then keep only the ordinary files."""
+    listing = run_seven_zip("l", "-slt", "-ba", "--", str(archive))
+    for name in re.findall(r"^Path = (.*?)\r?$", listing, re.M):
+        safe_rel(name)
+    if sum(int(n) for n in re.findall(r"^Size = (\d+)", listing, re.M)) > MAX_UNPACKED:
+        raise AppError("Archive unpacks to more than 20 GB, so it was refused.")
+    box = Path(tempfile.mkdtemp(prefix="unpack-", dir=dest.parent))
+    try:
+        run_seven_zip("x", f"-o{box}", "--", str(archive))
+        files = [Path(here) / n for here, _, names in os.walk(box) for n in names]
+        files = [f for f in files if f.is_file() and not f.is_symlink()]
+        if len(files) == 1 and files[0].suffix.lower() == ".tar" and not archive.name.lower().endswith(".tar"):
+            return unpack(files[0], dest)       # .tar.zst and the like are packed twice
+        for f in files:
+            target = dest / f.relative_to(box)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(f, target)
+    finally:
+        shutil.rmtree(box, ignore_errors=True)
+    return True
+
+
 def unpack(archive, dest):
     """Extract into dest. Returns False when the file isn't a supported archive."""
     low, total = archive.name.lower(), 0
@@ -511,9 +619,16 @@ def unpack(archive, dest):
                     if rel and m.isfile():
                         write(rel, t.extractfile(m), m.size)
             return True
-    except (zipfile.BadZipFile, tarfile.TarError, EOFError, RuntimeError, NotImplementedError):
-        raise AppError("The archive is damaged or password-protected.") from None
-    return False
+    except NotImplementedError:
+        pass        # packed in a way only 7-Zip knows
+    except RuntimeError:
+        raise AppError("The archive is password-protected. Unpack it yourself, then add the folder "
+                       "with Add from PC.") from None
+    except (zipfile.BadZipFile, tarfile.TarError, EOFError, gzip.BadGzipFile, lzma.LZMAError, zlib.error):
+        if not seven_zip():
+            raise AppError("The archive is damaged.") from None
+        # It may just have the wrong ending, which 7-Zip sees through.
+    return is_packed(archive.name) and unpack_other(archive, dest)
 
 
 # --------------------------------------------------------- install plans ----
@@ -702,7 +817,8 @@ def make_plan(stage, mod, settings, rules=None, source=False):
     set_items(plan)
     if any(Path(x).suffix.lower() in RUNNABLE_EXT for x in plan["ask"]):
         plan["note"] = "This mod has an installer or program that may need extra steps. Choose where its " \
-                       "files go, or just download them and follow the author's instructions."
+                       "files go, or " + ("follow the author's instructions." if is_local(mod.get("repo", ""))
+                                             else "just download them and follow the author's instructions.")
     elif plan["ask"]:
         plan["note"] = "Some files weren't recognised. Choose where they go, or ignore them."
     return plan
@@ -979,14 +1095,18 @@ class Engine:
         return self.data.joinpath("mods", repo.lower().replace("/", "__"), *clean)
 
     # tracking
+    @staticmethod
+    def _blank(repo):
+        return {"repo": repo, "prerelease": False, "pattern": "", "layout": "auto", "folder": "", "rules": {},
+                "fetched": None, "enabled": True, "latest": None, "installed": None, "previous": None,
+                "skip": None, "error": None}
+
     def add(self, text):
         repo = parse_repo(text)
         with self.lock:
             if any(r.lower() == repo.lower() for r in self.mods):
                 raise AppError(f"{repo} is already on your list.")
-            self.mods[repo] = {"repo": repo, "prerelease": False, "pattern": "", "layout": "auto",
-                               "folder": "", "rules": {}, "fetched": None, "enabled": True, "latest": None, "installed": None,
-                               "previous": None, "skip": None, "error": None}
+            self.mods[repo] = self._blank(repo)
             self.save()
         LOG.info("On the list: %s", repo)
         return repo
@@ -994,6 +1114,9 @@ class Engine:
     def check(self, repo, quiet=False):
         """Look for a newer version. Returns a message if the files on disk turned out to be another one.
         A quiet check, which the user didn't ask for, raises TryLater rather than showing it on the mod."""
+        if is_local(repo):
+            gone = self.look_for_gone(repo)
+            return self.spot(repo) or gone
         mod, releases = self.mods[repo], []
         try:
             releases = fetch_releases(repo)
@@ -1108,7 +1231,7 @@ class Engine:
         Returns a message if that changed anything. Never touches the files."""
         mod = self.mods.get(repo)
         inst = mod and mod["installed"]
-        if not inst or not mod["latest"]:
+        if not inst or not mod["latest"] or (is_local(repo) and not inst["files"]):
             return None
         releases = releases or [mod["latest"]]
         with self.spotting:
@@ -1130,7 +1253,7 @@ class Engine:
                 changed[Path(f["path"])] = now["sha"]
         key = [sorted((str(p), sha) for p, sha in changed.items()), [r["id"] for r in releases]]
         tried = self.spotted.get(repo) == key
-        hit = self._match(list(changed), releases, ctx, repo) if changed and not tried else None
+        hit = self._match(list(changed), releases, ctx, repo) if changed and not tried and not is_local(repo) else None
         if hit and hit["wrong"]:
             hit = None      # only some files are from that version
         with self.lock:
@@ -1228,9 +1351,8 @@ class Engine:
             return "gone", "Some files deleted" + tail
         if not m["enabled"]:
             return "off", "Disabled"
-        if inst.get("changed"):
-            return "ok", "Up to date, files edited"
-        return "ok", "Up to date"
+        fine = "Installed" if is_local(repo) else "Up to date"
+        return "ok", fine + (", files edited" if inst.get("changed") else "")
 
     def owner_of(self, path, but=None):
         n = norm(path)
@@ -1264,13 +1386,72 @@ class Engine:
             raise
         return plan
 
+    def prepare_local(self, paths, repo=None):
+        """Plan an install from files or a folder on this PC. repo is the mod it replaces, or None for a new one."""
+        paths = [Path(p) for p in paths]
+        game = folders(self.settings)["game"].resolve()
+        for p in paths:
+            real = p.resolve()
+            if real == game or game in real.parents or (p.is_dir() and real in game.parents):
+                raise AppError("That's already in your launcher's folder. Press Find installed mods to add mods "
+                               "you put there yourself.")
+        if first := first_part(paths):
+            paths = [first]
+        archives = [p for p in paths if p.is_file() and is_packed(p.name)]
+        if archives and len(paths) > 1:
+            raise AppError("Choose one archive at a time.")
+        tmp = Path(tempfile.mkdtemp(prefix="work-", dir=self.data))
+        new = None
+        try:
+            stage = tmp / "files"
+            stage.mkdir()
+            if archives:
+                unpack(archives[0], stage)
+            else:
+                total = 0
+                for p in paths:
+                    # A folder keeps its name, in case it's a plugins or scripts folder.
+                    for f in sorted(p.rglob("*")) if p.is_dir() else [p]:
+                        if f.is_symlink() or not f.is_file():
+                            continue
+                        total += f.stat().st_size
+                        if total > MAX_UNPACKED:
+                            raise AppError("That's more than 20 GB, so it was refused.")
+                        copy_into(f, stage / f.relative_to(p.parent))
+            found = sorted(f for f in stage.rglob("*") if f.is_file())
+            if not found:
+                raise AppError("There are no files in it.")
+            name, version = local_name(paths)
+            mark = hashlib.sha256("".join(f"{f.relative_to(stage).as_posix()} {sha_file(f)}\n" for f in found).encode())
+            latest = {"kind": "local", "id": mark.hexdigest()[:16], "label": version, "url": "", "assets": [],
+                      "date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "source": None,
+                      "notes": "Added from this PC, so the app can't look for newer versions. "
+                               "To update it, press **Update** and choose the newer file."}
+            with self.lock:
+                if not repo:
+                    names = {r.lower() for r in self.mods}
+                    repo = new = next(r for n in range(1, 10_000) if (
+                        r := f"{LOCAL}/{name}" + (f" ({n})" if n > 1 else "")).lower() not in names)
+                    self.mods[repo] = self._blank(repo)
+                    LOG.info("On the list: %s", repo)
+            plan = {"repo": repo, "tmp": tmp, "stage": stage, "asset": {"id": None}, "latest": latest,
+                    "source": False, "new": bool(new)}
+            return self.replan(plan, None)
+        except BaseException as e:
+            shutil.rmtree(tmp, ignore_errors=True)
+            if new:
+                self.mods.pop(new, None)
+            if isinstance(e, OSError):
+                raise AppError(f"Couldn't read it: {e.strerror or e}") from None
+            raise
+
     def replan(self, plan, rules):
         """Work out destinations again, for example after the user changed one."""
         mod = self.mods[plan["repo"]]
         plan.update(make_plan(plan["stage"], mod, self.settings, rules, plan["source"]))
         if mod["installed"] and mod["installed"].get("adopted") and mod["layout"] == "auto":
             self._keep_places(plan, mod["installed"]["files"])
-        plan["conflicts"] = sorted({f"{Path(d).name} (from {o})" for _, d in plan["items"]
+        plan["conflicts"] = sorted({f"{Path(d).name} (from {title_of(o)})" for _, d in plan["items"]
                                     if (o := self.owner_of(d, but=plan["repo"]))})
         return plan
 
@@ -1297,6 +1478,10 @@ class Engine:
 
     def discard(self, plan):
         shutil.rmtree(plan["tmp"], ignore_errors=True)
+        with self.lock:
+            if plan.get("new") and plan["repo"] in self.mods and not self.mods[plan["repo"]]["installed"]:
+                del self.mods[plan["repo"]]     # a mod from this PC that wasn't installed after all
+                self.save()
 
     def apply(self, plan):
         repo, latest = plan["repo"], plan["latest"]
@@ -1338,6 +1523,7 @@ class Engine:
                 self.set_enabled(repo, False)
 
     def _install(self, repo, mod, plan, record):
+        latest = plan["latest"]
         old = mod["installed"]
         old_files = {norm(f["path"]): f for f in (old["files"] if old else [])}
         snap = self.dir_for(repo, f"backup-{time.time_ns()}")
@@ -1386,6 +1572,8 @@ class Engine:
                     record["files"].append(f)
                     continue
                 self._remove_file(f)
+            if latest["kind"] == "local":
+                mod["latest"] = latest
             stale = mod["previous"]
             if previous and not previous["files"]:
                 previous = None     # nothing to go back to
@@ -1407,7 +1595,7 @@ class Engine:
                 raise AppError(f"Install failed and was undone: {e}") from None
             raise
         self._prune(repo, mod, stale)
-        msg = f"{repo} {record['label']} installed ({len(record['files'])} file{'s' * (len(record['files']) != 1)})."
+        msg = " ".join([title_of(repo), *record["label"].split()]) + f" installed ({len(record['files'])} file{'s' * (len(record['files']) != 1)})."
         if kept:
             msg += " Kept your settings in " + ", ".join(kept[:4]) + "."
         return msg
@@ -1479,7 +1667,7 @@ class Engine:
                     self._move(repo, moves)
                     moved += 1
                 except AppError as e:
-                    problems.append(f"{repo}: {e}")
+                    problems.append(f"{title_of(repo)}: {e}")
         return moved, problems
 
     def _move(self, repo, moves):
@@ -1551,8 +1739,12 @@ class Engine:
             mod.update(installed=dict(prev, files=[{k: v for k, v in f.items() if k != "saved"}
                                                    for f in prev["files"]]),
                        previous=None, skip=cur["id"])
+            if is_local(repo):      # there's no newer version to skip, only this file
+                mod.update(latest=dict(mod["latest"], id=prev["id"], label=prev["label"], date=prev["date"]), skip=None)
             self.save()
             self._prune(repo, mod, None)
+            if is_local(repo):
+                return f"{title_of(repo)} is back on {prev['label'] or 'the earlier files'}."
             return f"{repo} is back on {prev['label']}. {cur['label']} will be skipped."
 
     @staticmethod
@@ -1575,7 +1767,7 @@ class Engine:
             for f in files:
                 src, dest = (off(f["path"]), Path(f["path"])) if on else (Path(f["path"]), off(f["path"]))
                 if on and (other := self.owner_of(dest, but=repo)):
-                    raise AppError(f"{dest.name} is now used by {other}.")
+                    raise AppError(f"{dest.name} is now used by {title_of(other)}.")
                 if src.is_file():
                     if dest.exists() and not (on and f.get("original")):
                         raise AppError(f"{dest.name} already exists. Move or delete it, then try again.")
@@ -1597,7 +1789,7 @@ class Engine:
                 raise AppError("Couldn't rename the mod's files. Close the game and try again.") from None
             mod["enabled"] = on
             self.save()
-            return f"{repo} {'enabled' if on else 'disabled'}."
+            return f"{title_of(repo)} {'enabled' if on else 'disabled'}."
 
     def uninstall(self, repo, forget=False):
         with self.lock:
@@ -1619,7 +1811,7 @@ class Engine:
             if forget:
                 del self.mods[repo]
             self.save()
-            msg = f"{repo} removed."
+            msg = f"{title_of(repo)} removed."
             return msg + (" Left your edited settings: " + ", ".join(left) + "." if left else "")
 
     # finding mods that were there before this app
@@ -1786,7 +1978,7 @@ class Engine:
             for x in [actual(f), *(f.with_suffix(e) for e in CONFIG_EXT)]:
                 if x.is_file():
                     links += [k for k in self.look(x)["links"] if k not in links]
-        listed = [r for r in self.mods if similar(r.split("/")[1], stem)]
+        listed = [r for r in self.mods if not is_local(r) and similar(r.split("/")[1], stem)]
         near = [k for k in links if similar(k.split("/")[1], stem)]
         row["options"] = list(dict.fromkeys(listed + near + links))[:4]
         # One clear link inside the file is good evidence even without a version match.
@@ -2014,7 +2206,7 @@ class Engine:
         if key in self.cache["zips"]:
             return self.cache["zips"][key]
         name = asset["name"].lower()
-        archive = name.endswith((".zip", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar"))
+        archive = is_packed(name)
         if not archive and asset["size"] and asset["size"] not in [size for size, _ in wanted]:
             return None         # a single file of another size can't be the same file
 
@@ -2168,7 +2360,8 @@ class Engine:
                 "id": latest["id"], "label": latest["label"], "date": latest["date"],
                 "asset_id": None, "adopted": True, "files": files})
             self.save()
-            return f"{repo} marked as installed at {latest['label']}. You'll be told about newer versions."
+            return f"{title_of(repo)} is kept as it is." if is_local(repo) else \
+                f"{repo} marked as installed at {latest['label']}. You'll be told about newer versions."
 
 
 # -------------------------------------------------------- release notes ----
@@ -2516,9 +2709,10 @@ def make_report(engine):
         log = (engine.data / "log.txt").read_text("utf-8", "replace")
     except OSError:
         log = ""
-    repos = set(engine.mods) | set(re.findall(r"^\S+ \S+ INFO On the list: (\S+/\S+)$", log, re.M))
+    repos = set(engine.mods) | set(re.findall(r"^\S+ \S+ INFO On the list: (.+/.+)$", log, re.M))
+    ask = sorted(r for r in repos if not is_local(r))   # files from this PC are nobody else's business
     with ThreadPoolExecutor(8) as pool:
-        public = {r for r, seen in zip(sorted(repos), pool.map(is_public, sorted(repos))) if seen}
+        public = {r for r, seen in zip(ask, pool.map(is_public, ask)) if seen}
     scrub = Scrubber(engine, repos - public)
     st = engine.settings
     lines = [f"{APP} {VERSION} ({package_name()})", f"System: {system_name()}, {platform.machine()}"]
@@ -2532,8 +2726,8 @@ def make_report(engine):
               "", f"Mods: {len(engine.mods)}"]
     for repo, m in sorted(engine.mods.items()):
         inst, latest = m["installed"], m["latest"]
-        lines.append(f"- {repo}: {engine.status(repo)[1]}. Installed {inst['label'] if inst else 'none'}, latest "
-                     f"{latest['label'] if latest else 'unknown'}, {len(inst['files']) if inst else 0} files, "
+        lines.append(f"- {repo}: {engine.status(repo)[1]}. Installed {(inst['label'] or 'no version') if inst else 'none'}, latest "
+                     f"{(latest['label'] or 'no version') if latest else 'unknown'}, {len(inst['files']) if inst else 0} files, "
                      f"layout {m['layout']}")
     summary, log = scrub.clean("\n".join(lines)), scrub.clean(log).strip()
     return {"summary": summary, "log": log, "text": f"{summary}\n\nLog\n{log}\n", "scrub": scrub, "public": public}
@@ -2610,6 +2804,18 @@ def folder_commands(title, start, window):
     start = os.path.join(start or str(Path.home()), "")
     commands = [["kdialog", "--title", title, "--attach", str(window), "--getexistingdirectory", start],
                 ["zenity", "--file-selection", "--directory", "--title", title, "--filename", start]]
+    if "KDE" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":"):
+        commands.reverse()
+    return [c for c in commands if shutil.which(c[0])]
+
+
+def file_commands(title, start, window):
+    """The same for choosing one or more files."""
+    start = os.path.join(start or str(Path.home()), "")
+    commands = [["kdialog", "--title", title, "--attach", str(window), "--multiple", "--separate-output",
+                 "--getopenfilename", start],
+                ["zenity", "--file-selection", "--multiple", "--separator", "\n", "--title", title,
+                 "--filename", start]]
     if "KDE" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":"):
         commands.reverse()
     return [c for c in commands if shutil.which(c[0])]
@@ -2724,9 +2930,9 @@ def run_gui(engine):
             except (AttributeError, OSError, ValueError):
                 pass
 
-    def pick_folder(parent, title, start=None):
-        """Ask for a folder with the desktop's own picker, or Tk's where there isn't one."""
-        for command in [] if WINDOWS else folder_commands(title, start, parent.winfo_id()):
+    def run_picker(parent, commands):
+        """What the user picked in the desktop's own picker, "" if cancelled, None if there isn't one."""
+        for command in commands:
             try:
                 proc = subprocess.Popen(command, env=outside_env(), stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -2748,11 +2954,26 @@ def run_gui(engine):
                 proc.communicate()
                 return ""
             picked = os.fsdecode(proc.communicate()[0]).rstrip("\n")
-            if proc.returncode == 0 and os.path.isdir(picked):
+            if proc.returncode == 0 and picked:
                 return picked
             if proc.returncode == 1:        # cancelled
                 return ""
+        return None
+
+    def pick_folder(parent, title, start=None):
+        picked = None if WINDOWS else run_picker(parent, folder_commands(title, start, parent.winfo_id()))
+        if picked is not None and (not picked or os.path.isdir(picked)):
+            return picked
         return filedialog.askdirectory(parent=parent, title=title, initialdir=start or None, mustexist=True)
+
+    def pick_files(parent, title, start=None):
+        """A list of files, empty if cancelled."""
+        picked = None if WINDOWS else run_picker(parent, file_commands(title, start, parent.winfo_id()))
+        if picked is not None:
+            files = picked.split("\n") if picked else []
+            if all(map(os.path.isfile, files)):
+                return files
+        return list(filedialog.askopenfilenames(parent=parent, title=title, initialdir=start or None))
 
     s = ttk.Style(root)
     s.theme_use("clam")
@@ -2965,7 +3186,9 @@ def run_gui(engine):
     for event in ("<KeyRelease>", "<FocusIn>", "<FocusOut>", "<<Paste>>"):
         entry.bind(event, lambda e: root.after(1, show_hint), add="+")
     show_hint()
-    ttk.Button(addbar, text="Add mod", command=lambda: add_repo()).pack(side="left", padx=(int(8 * k), int(20 * k)))
+    ttk.Button(addbar, text="Add mod", command=lambda: add_repo()).pack(side="left", padx=int(8 * k))
+    local_btn = ttk.Button(addbar, text="Add from PC", command=lambda: local_menu(local_btn))
+    local_btn.pack(side="left", padx=(0, int(20 * k)))
     check_btn = ttk.Button(addbar, text="Check for updates", command=lambda: check_all())
     check_btn.pack(side="left")
     update_all_btn = ttk.Button(addbar, text="Update all", style="Main.TButton", command=lambda: update_all())
@@ -3082,7 +3305,8 @@ def run_gui(engine):
             meta_text.set("")
             state_text.set("")
             write_notes(render_notes(
-                "Paste a mod's GitHub link at the top and press **Add mod**.\n\nAlready have mods? Press "
+                "Paste a mod's GitHub link at the top and press **Add mod**, or press **Add from PC** for one you "
+                "downloaded yourself.\n\nAlready have mods? Press "
                 "**Find installed mods** and they'll be picked up from your launcher's folder."))
             return
         latest, inst = m["latest"], m["installed"]
@@ -3094,6 +3318,9 @@ def run_gui(engine):
             about.append(f"{inst['label']} installed" if inst["label"] != "unknown" else "installed version unknown")
         if latest and nice_date(latest["date"]):
             about.append(f"{latest['label']} released {nice_date(latest['date'])}")
+        if is_local(repo):
+            about = ["from this PC"] + ([inst["label"]] if inst and inst["label"] else []) + (
+                [f"added {nice_date(inst['date'])}"] if inst and nice_date(inst["date"]) else [])
         meta_text.set("   \u00b7   ".join(about))
         state_text.set(text)
         state_label.configure(foreground=MUTED if code in ("off", "unknown", "skipped") else COLORS[code])
@@ -3109,7 +3336,9 @@ def run_gui(engine):
                        ("take it off your list", ("p",), forget) if inst["gone"] == "all" else
                        ("keep it as it is", ("p",), lambda: simple(engine.mark_installed)),
                        (".\n", ("p", "dim"), None), ("\n", ("gap",), None)]
-        if inst and inst.get("changed"):
+        if inst and inst.get("changed") and is_local(repo):
+            pieces += [("This mod's files changed since you added it.\n", ("p", "dim"), None), ("\n", ("gap",), None)]
+        elif inst and inst.get("changed"):
             pieces += [("This mod's files changed since they were installed, and they don't match a version on "
                         "GitHub. Updating replaces them, but you can roll back.\n", ("p", "dim"), None),
                        ("\n", ("gap",), None)]
@@ -3150,9 +3379,11 @@ def run_gui(engine):
             b.state(["!disabled" if idle and on[name] else "disabled"])
         fresh = not m or not inst or code in ("update", "unsure", "gone")
         buttons["install"].configure(style="Card.Main.TButton" if fresh else "Card.TButton")
-        buttons["install"].configure(text="Update" if code in ("update", "unsure", "skipped") else "Reinstall" if inst else "Install")
+        buttons["install"].configure(text="Update" if code in ("update", "unsure", "skipped") or (
+            repo and is_local(repo) and code != "gone") else "Reinstall" if inst else "Install")
         buttons["toggle"].configure(text="Disable" if not m or m["enabled"] else "Enable")
         scan_btn.state(["!disabled" if idle else "disabled"])
+        local_btn.state(["!disabled" if idle else "disabled"])
         check_btn.state(["!disabled" if idle and engine.mods else "disabled"])
         waiting = [r for r in engine.mods if engine.status(r)[0] == "update"]
         update_all_btn.configure(text=f"Update all ({len(waiting)})" if waiting else "Update all")
@@ -3204,12 +3435,45 @@ def run_gui(engine):
         say(f"Checking {repo}...")
         background(lambda: engine.check(repo), lambda _: say(f"Added {repo}."))
 
+    def local_menu(button, repo=None):
+        """Choose between files and a folder, then install. repo is the mod to replace."""
+        if busy["n"]:
+            return
+        if not engine.settings["game"]:
+            messagebox.showinfo(APP, "Choose your launcher's folder first.", parent=root)
+            settings_dialog()
+            return
+        menu = tk.Menu(root, tearoff=0, bg=FIELD, fg=TEXT, activebackground=SEL, activeforeground=TEXT, bd=0, font=font)
+        menu.add_command(label="Zip, rar, 7z or mod files", command=lambda: add_local(pick_files(
+            root, "Choose a packed mod, or the files of one mod", last_place[0]), repo))
+        menu.add_command(label="Folder", command=lambda: add_local(list(filter(None, [pick_folder(
+            root, "Choose the mod's folder", last_place[0])])), repo))
+        menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height() + int(4 * k))
+
+    last_place = [None]
+
+    def add_local(paths, repo=None):
+        if not paths or busy["n"]:
+            return
+        last_place[0] = str(Path(paths[0]).parent)
+        name = local_name([Path(p) for p in paths])[0]
+        same = next((r for r in engine.mods if r.lower() == f"{LOCAL}/{name}".lower()), None)
+        if same and not repo:
+            answer = messagebox.askyesnocancel(APP, f"{title_of(same)} is already on your list.\n\nReplace it with this one? "
+                                                    "Choose No to add it as a separate mod.", parent=root)
+            if answer is None:
+                return
+            repo = same if answer else None
+        say("Reading the mod...")
+        background(lambda: engine.prepare_local(paths, repo), lambda plan: place(plan["repo"], plan))
+
     checked = {"at": 0.0, "running": False}
 
     def auto_check(focus=False):
         """Check in the background: no pop-ups, and the buttons stay usable."""
         if not engine.settings["check_on_start"] or not engine.settings["game"] or busy["n"] or checked["running"] \
-                or root.grab_current() or not can_check(len(engine.mods), time.time() - checked["at"], focus):
+                or root.grab_current() or not can_check(
+                    sum(not is_local(r) for r in engine.mods), time.time() - checked["at"], focus):
             return
         checked.update(at=time.time(), running=True)
         repos = list(engine.mods)
@@ -3495,6 +3759,9 @@ def run_gui(engine):
         repo = selected()
         if not repo:
             return
+        if is_local(repo):
+            local_menu(buttons["install"], repo)
+            return
         m = engine.mods[repo]
         if not isinstance(asset, dict):
             try:
@@ -3510,21 +3777,27 @@ def run_gui(engine):
         quick = not ask and engine.status(repo)[0] == "update"
         say(f"Downloading {asset['name']}...")
 
-        def ready(plan):
-            # Updates with nothing new to decide go straight in.
-            if plan["mode"] == "install" and not (quick and not plan["ask"] and not plan["conflicts"]):
-                say("Choose where the files go.")
-                if not placement(plan):
-                    engine.discard(plan)
-                    say("Cancelled. Nothing was changed.")
-                    return
+        background(lambda: engine.prepare(repo, asset, progress), lambda plan: place(repo, plan, quick))
 
-            def done(text):
-                say(text)
-                if plan["mode"] == "download":
-                    open_path(engine.dir_for(repo, "downloads", plan["latest"]["label"]))
-            background(lambda: engine.apply(plan), done)
-        background(lambda: engine.prepare(repo, asset, progress), ready)
+    def place(repo, plan, quick=False):
+        """Show where the files go, then install them."""
+        # Updates with nothing new to decide go straight in.
+        if plan["mode"] == "install" and not (quick and not plan["ask"] and not plan["conflicts"]):
+            say("Choose where the files go.")
+            if not placement(plan):
+                engine.discard(plan)
+                refresh()
+                say("Cancelled. Nothing was changed.")
+                return
+
+        def done(text):
+            say(text)
+            if plan["mode"] == "download":
+                open_path(engine.dir_for(repo, "downloads", plan["latest"]["label"]))
+            refresh()
+            if repo in engine.mods:
+                tree.selection_set(repo)
+        background(lambda: engine.apply(plan), done)
 
     def open_path(path):
         if path and Path(path).is_dir():
@@ -3569,13 +3842,13 @@ def run_gui(engine):
 
     def uninstall():
         repo = selected()
-        if messagebox.askokcancel(APP, f"Remove {repo}'s files from the game?\n\n"
+        if messagebox.askokcancel(APP, f"Remove {title_of(repo)}'s files from the game?\n\n"
                                        "Settings files you edited are left in place.", parent=root):
             simple(engine.uninstall)
 
     def forget():
         repo = selected()
-        if messagebox.askokcancel(APP, f"Uninstall {repo} and take it off your list?", parent=root):
+        if messagebox.askokcancel(APP, f"Uninstall {title_of(repo)} and take it off your list?", parent=root):
             simple(engine.uninstall, True)
 
     def skip():
@@ -3602,6 +3875,13 @@ def run_gui(engine):
 
         def item(label, cmd, on):
             menu.add_command(label=label, command=cmd, state="normal" if on else "disabled")
+        b = buttons["more"]
+        where = b.winfo_rootx(), b.winfo_rooty() + b.winfo_height() + int(4 * k)
+        if is_local(selected()):
+            item("Open its folder", open_folder, inst and inst["files"])
+            item("Uninstall", forget, True)
+            menu.tk_popup(*where)
+            return
         item("Open on GitHub", lambda: open_outside("https://github.com/" + selected()), True)
         item("Options", options_dialog, True)
         menu.add_separator()
@@ -3616,8 +3896,7 @@ def run_gui(engine):
         menu.add_separator()
         item("Uninstall", uninstall, inst)
         item("Uninstall and remove from list", forget, True)
-        b = buttons["more"]
-        menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height() + int(4 * k))
+        menu.tk_popup(*where)
 
     buttons = {}
     for name, label, cmd in (
@@ -3680,7 +3959,7 @@ def run_gui(engine):
         repo = plan["repo"]
         rules = dict(engine.mods[repo].get("rules", {}))
         d, f = dialog("Where the files go")
-        ttk.Label(f, text=f"{repo}  {plan['latest']['label']}", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(f, text=f"{title_of(repo)}  {plan['latest']['label']}", style="Title.TLabel").pack(anchor="w")
         note = tk.StringVar()
         ttk.Label(f, textvariable=note, style="Muted.TLabel", wraplength=int(800 * k), justify="left").pack(
             anchor="w", pady=(2, 10))
@@ -3785,8 +4064,9 @@ def run_gui(engine):
         end.pack(fill="x", pady=(12, 0))
         go = ttk.Button(end, text="Install", style="Main.TButton", command=lambda: finish(False))
         go.pack(side="right")
-        ttk.Button(end, text="Just download", command=lambda: finish(True)).pack(side="right", padx=8)
-        ttk.Button(end, text="Cancel", command=d.destroy).pack(side="right")
+        if not is_local(repo):
+            ttk.Button(end, text="Just download", command=lambda: finish(True)).pack(side="right", padx=(8, 0))
+        ttk.Button(end, text="Cancel", command=d.destroy).pack(side="right", padx=8)
         fill()
         run_dialog(d)
         return bool(yes)
@@ -3982,7 +4262,7 @@ def run_gui(engine):
             return
         wrong = engine.misplaced()
         if wrong:
-            names = "\n".join(sorted(wrong)[:12]) + (f"\nand {len(wrong) - 12} more" if len(wrong) > 12 else "")
+            names = "\n".join(sorted(map(title_of, wrong))[:12]) + (f"\nand {len(wrong) - 12} more" if len(wrong) > 12 else "")
             if messagebox.askyesno(APP, f"Your launcher uses {st['dlls']}, {st['plugins']} and {st['scripts']}, but "
                                         f"these mods are in other folders:\n\n{names}\n\n"
                                         "Move them to the right ones? Close the game first.", parent=root):
@@ -4120,7 +4400,7 @@ def run_gui(engine):
         what = box(4)
         ttk.Label(f, text="Is it about one mod?").pack(anchor="w", pady=(10, 0))
         nothing, names = "No, or not sure", sorted(engine.mods)
-        about = ttk.Combobox(f, values=[nothing, *names], state="readonly", font=font)
+        about = ttk.Combobox(f, values=[nothing, *(n for n in names if not is_local(n))], state="readonly", font=font)
         about.set(nothing)
         about.pack(fill="x", pady=(4, 0))
         ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=wide,
@@ -4310,7 +4590,8 @@ def run_gui(engine):
         offer()
 
     tree.bind("<<TreeviewSelect>>", lambda e: (show_notes(), refresh_buttons()))
-    tree.bind("<Double-1>", lambda e: selected() and open_outside("https://github.com/" + selected()))
+    tree.bind("<Double-1>", lambda e: selected() and (
+        open_folder() if is_local(selected()) else open_outside("https://github.com/" + selected())))
 
     def close():
         if busy["n"] and not messagebox.askokcancel(APP, "Still working. Close anyway?", parent=root):

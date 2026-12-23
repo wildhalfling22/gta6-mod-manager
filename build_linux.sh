@@ -9,11 +9,13 @@ NAME=GTA6ModManager
 ARCH=$(uname -m)
 
 rm -rf build "dist/$NAME" "dist/$NAME-linux.tar.gz" "dist/$NAME-$ARCH.AppImage"
+"$PYTHON" build_files.py build
 "$PYTHON" -m PyInstaller --noconfirm --log-level WARN --onedir --windowed --name "$NAME" \
     --distpath dist --workpath build --specpath build gta6_mod_manager.pyw
 # These belong to the system's own libxcb, which isn't bundled. Copies from the build machine
 # would only make the app need a newer Linux.
 (cd "dist/$NAME/_internal" && rm -f libXau.so.* libXdmcp.so.* libbsd.so.* libmd.so.*)
+cp -r build/7zip "dist/$NAME/_internal/"
 cp README.md LICENSE "dist/$NAME/"
 tar -C dist --owner=0 --group=0 -czf "dist/$NAME-linux.tar.gz" "$NAME"
 
@@ -32,7 +34,6 @@ Terminal=false
 Categories=Game;
 StartupWMClass=Gta6-mod-manager
 EOF
-"$PYTHON" build_files.py build
 cp build/icon.png "$APPDIR/gta6-mod-manager.png"
 ln -s gta6-mod-manager.png "$APPDIR/.DirIcon"
 ARCH=$ARCH "${APPIMAGETOOL:-appimagetool}" --no-appstream \

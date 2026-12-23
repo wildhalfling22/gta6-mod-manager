@@ -7,6 +7,7 @@ A desktop app for Windows and Linux that finds, installs and updates GTA 6 mods 
 ## Features
 
 - Add a mod by pasting its GitHub link, then install, update, roll back, disable or uninstall it.
+- Install mods you downloaded yourself from a `.zip`, `.7z`, `.rar` or other packed file, loose files or a folder.
 - Find mods you already have installed and check whether they need updates.
 - Check for updates every half hour and when you come back to the window.
 - Update a mod by hand if you prefer. The app compares its files with the mod's releases and notices the new version by itself.
@@ -74,3 +75,5 @@ You can also [write one yourself](../../issues/new/choose). Never paste your Git
 ## License
 
 [MIT](LICENSE). This project isn't affiliated with Rockstar Games.
+
+The downloads include [7-Zip](https://github.com/ip7z/7zip) by Igor Pavlov, which opens `.7z` and `.rar` files. It's under the GNU LGPL, with the unRAR restriction for some of its code. Its license is in the `7zip` folder of the Linux download and [on GitHub](https://github.com/ip7z/7zip/blob/main/DOC/License.txt). When running from source, install 7-Zip yourself to open those files.

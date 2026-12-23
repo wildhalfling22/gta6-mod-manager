@@ -35,6 +35,11 @@ jobs:
       - name: Build
         shell: cmd
         run: build_windows.bat nopause
+      - name: Check that 7-Zip works and is inside
+        shell: cmd
+        run: |
+          build\7zip\7z.exe i | findstr /c:"Rar5" || exit /b 1
+          build\venv\Scripts\pyi-archive_viewer.exe -l dist\GTA6ModManager.exe | findstr /c:"7z.dll" || exit /b 1
       - name: Check that it opens
         shell: pwsh
         run: |
@@ -89,6 +94,7 @@ jobs:
             timeout 60 xvfb-run -a sh -c '"$0" & xdotool search --sync --onlyvisible --name "^GTA 6 Mod Manager$"' "$app"
             echo "Opened: $app"
           done
+          dist/GTA6ModManager/_internal/7zip/7zzs i | grep Rar5
       - uses: actions/upload-artifact@v7
         with:
           name: linux
