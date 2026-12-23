@@ -38,7 +38,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 APP = "GTA 6 Mod Manager"
-VERSION = "0.10.1"
+VERSION = "0.10.2"
 HOME_REPO = "wildhalfling22/gta6-mod-manager"     # where the app's own releases are
 API = "https://api.github.com"
 LOG = logging.getLogger("gta6-mod-manager")
@@ -481,16 +481,31 @@ def expand(text):
     return Path(os.path.expandvars(os.path.expanduser(text)))
 
 
-def detect_style(root):
-    """Folder names for this launcher: root/mods (VODKA style) or root/bin/mods (LarpCity style)."""
-    root = Path(root)
-    plain = any((root / d).is_dir() for d in KNOWN_DIRS)
-    in_bin = any((root / "bin" / d).is_dir() for d in KNOWN_DIRS)
-    pre = "bin/" if in_bin and not plain else ""
-    # Windows only loads loader files from beside the .exe.
-    beside = pre and not any(root.glob("*.exe")) and any((root / "bin").glob("*.exe"))
+def is_larp(root):
+    """LarpCity and Larp More Better keep the program that runs the game in bin."""
+    return any((Path(root) / "bin").glob("[Ll][Aa][Rr][Pp]*.[Ee][Xx][Ee]"))
+
+
+def style_folders(root, in_bin):
+    """Folder settings for root/mods (VODKA style) or root/bin/mods (Larp style)."""
+    root, pre = Path(root), "bin/" if in_bin else ""
+    # Windows only loads loader files from beside the .exe that runs the game.
+    beside = in_bin and (is_larp(root) or (not any(root.glob("*.exe")) and any((root / "bin").glob("*.exe"))))
     return {"dlls": pre + "mods", "plugins": pre + "plugins", "scripts": pre + "scripts",
             "loader": "bin" if beside else "."}
+
+
+def detect_style(root):
+    """Folder settings that suit the launcher in this folder."""
+    root = Path(root)
+
+    def has(base):
+        return {d for d in KNOWN_DIRS if (base / d).is_dir()}
+    plain, inner = has(root), has(root / "bin")
+    # Larp More Better makes a mods folder in the root too, but only reads plugins and scripts from bin.
+    return style_folders(root, is_larp(root) or (
+        inner and not plain or plain == {"mods"} and bool(inner - plain)
+        or not plain and not any(root.glob("*.exe")) and any((root / "bin").glob("*.exe"))))
 
 
 def folders(settings):
@@ -601,11 +616,10 @@ def make_plan(stage, mod, settings, rules=None, source=False):
     names = {f.name.lower() for f in files}
 
     def loader_place(f):
-        """VISE's core sits in the root. ViceHook keeps its plugins beside ViceHook.dll in mods."""
+        """VISE's core sits with the loader files. ViceHook keeps its plugins beside ViceHook.dll in mods."""
         name = f.name.lower()
         if names & VISE_FILES:
-            core = {"vise_core.dll", "vice_core.dll", "vicehook.dll", "vicehook.ini", "vise.ini"}
-            return where["loader"] / f.name if name in core else None
+            return where["loader"] / f.name if name in LOADER_CORE else None
         if "vicehook.dll" in names and name in VICEHOOK_FILES | {"vicehook.dll", "vicehook.ini", "vicemenu.ini"}:
             return where["mods"] / f.name
         return None
@@ -614,7 +628,7 @@ def make_plan(stage, mod, settings, rules=None, source=False):
         if layout == "asis":
             return where["root"] / f
         if layout == "folder":
-            return where["root"] / expand(mod.get("folder") or "mods") / f
+            return (where["root"] / expand(mod["folder"]) if mod.get("folder") else where["mods"]) / f
         if unsure(f):
             return None
         i = known_index(f)
@@ -668,6 +682,7 @@ SKIP_DIRS = {"node_modules", ".git", ".versions"}
 VISE, VICEHOOK = "letilav0/VISE", "0x000NULL/vicehook"
 VISE_FILES = {"vise_core.dll", "vice_core.dll", "vise-luau.asi", "vise-menu.asi", "vise-textures.asi",
               "vise-vfs.asi", "vise-console.asi", "vise-mnk.asi"}
+LOADER_CORE = {"vise_core.dll", "vice_core.dll", "vicehook.dll", "vicehook.ini", "vise.ini"}
 VICEHOOK_FILES = {"vicemenu.asi", "vicelua.asi", "viceluau.asi", "vicejs.asi", "vicemodsdk.asi"}
 SHARED_FILES = {"vicehook.dll", "hello.asi"}    # VISE ships these too, so the other files decide
 LOADER_FILES = VISE_FILES | VICEHOOK_FILES | {"vicehook.dll"}
@@ -861,9 +876,14 @@ class Engine:
                 self.mods = saved["mods"]
             except (ValueError, KeyError, TypeError):
                 shutil.copy(self.file, self.data / f"state-damaged-{int(time.time())}.json")
-        names = ("plugins", "scripts", "dlls", "loader")
-        if self.settings["game"] and [self.settings[n] for n in names] == ["plugins", "scripts", "mods", "."]:
-            self.settings.update(detect_style(expand(self.settings["game"])))
+        # Versions before 0.10.2 could pick the wrong folders for Larp launchers, so look once more.
+        # Folders the user typed themselves are left alone.
+        if self.settings["game"] and not self.settings.get("style_checked"):
+            game = expand(self.settings["game"])
+            now = {n: self.settings[n] for n in ("dlls", "plugins", "scripts", "loader")}
+            if now in ({**style_folders(game, b), "loader": "."} for b in (False, True)) and game.is_dir():
+                self.settings.update(detect_style(game))
+                self.settings["style_checked"] = True
         self._unpark()
         self._load_token()
 
@@ -1289,6 +1309,98 @@ class Engine:
                 parent = parent.parent
         except (OSError, AppError):
             pass
+
+    # moving mods after the folder settings change
+    def misplaced(self):
+        """{repo: {old path: new path}} for mods this app put in another style's folders."""
+        try:
+            where = folders(self.settings)
+        except AppError:
+            return {}
+        root, out = where["root"], {}
+        old = [(base / d, where[d]) for base in (root, root / "bin") for d in sorted(KNOWN_DIRS)]
+        current = {norm(p) for p in where.values()}
+
+        def target(path, rules):
+            chosen = [root / expand(t[5:]) for t in rules if t.startswith("path:")]
+            if any(p == path or p in path.parents for p in chosen):
+                return None     # the user typed this folder
+            for base, new in old:
+                if norm(base) not in current and base in path.parents:
+                    return new / path.relative_to(base)
+            loader = path.stem.lower() in PROXY_DLLS and path.suffix.lower() in CONFIG_EXT | {".dll"} \
+                or path.name.lower() in LOADER_CORE
+            if loader and "root" not in rules and path.parent in (root, root / "bin") and norm(path.parent) != norm(where["loader"]):
+                return where["loader"] / path.name
+            return None
+        for repo, mod in self.mods.items():
+            inst = mod["installed"]
+            # Mods found by scanning stay where they were found.
+            if not inst or inst.get("adopted") or mod["layout"] != "auto":
+                continue
+            rules = set(mod.get("rules", {}).values())
+            files = inst["files"] + (mod["previous"]["files"] if mod["previous"] else [])
+            moves = {f["path"]: str(t) for f in files if (t := target(Path(f["path"]), rules))}
+            if any(f["path"] in moves for f in inst["files"]):
+                out[repo] = moves
+        return out
+
+    def move_misplaced(self):
+        """Move those mods to the folders the launcher uses. Returns (how many moved, problems)."""
+        moved, problems = 0, []
+        with self.lock:
+            for repo, moves in self.misplaced().items():
+                try:
+                    self._move(repo, moves)
+                    moved += 1
+                except AppError as e:
+                    problems.append(f"{repo}: {e}")
+        return moved, problems
+
+    def _move(self, repo, moves):
+        mod, todo = self.mods[repo], []
+        for f in mod["installed"]["files"]:
+            if f["path"] not in moves:
+                continue
+            dest, parked = Path(moves[f["path"]]), not mod["enabled"] and switchable(f)
+            src, to = (off(f["path"]), off(dest)) if parked else (Path(f["path"]), dest)
+            if self.owner_of(dest, but=repo):
+                raise AppError(f"{dest.name} is already there from another mod.")
+            for there in (dest, off(dest)):
+                if there.is_file() and src.is_file() and sha_file(there) != sha_file(src):
+                    raise AppError(f"a different {dest.name} is already there.")
+            if src.is_file():
+                todo.append((f, src, to, parked))
+        made = []
+        try:
+            for f, src, to, parked in todo:
+                if not to.exists():
+                    made.append(to)
+                    copy_into(src, to)
+        except OSError as e:
+            for to in made:
+                to.unlink(missing_ok=True)
+            raise AppError(f"couldn't copy its files ({e.strerror}).") from None
+        # From here every file is in its new place, so save that before clearing the old ones.
+        old = [(dict(f), src, parked) for f, src, to, parked in todo]
+        for part in (mod["installed"], mod["previous"]):
+            for f in part["files"] if part else []:
+                if f["path"] in moves:
+                    f.update(path=moves[f["path"]], original=None)
+        self.save()
+        stuck = []
+        for f, src, parked in old:
+            try:
+                if parked:
+                    src.unlink(missing_ok=True)
+                else:
+                    self._remove_file(f)
+            except OSError:
+                stuck.append(str(src))
+        self._prune(repo, mod, None)
+        if stuck:
+            raise AppError("moved, but these old copies are in use. Close the game and delete them:\n"
+                           + "\n".join(stuck))
 
     def rollback(self, repo):
         with self.lock:
@@ -3629,7 +3741,7 @@ def run_gui(engine):
         if not finished:
             close()
             return
-        engine.settings.update(detect_style(chosen[0]), game=str(chosen[0]))
+        engine.settings.update(detect_style(chosen[0]), game=str(chosen[0]), style_checked=True)
         engine.save()
         say(f"Using {chosen[0]}")
         if messagebox.askyesno(APP, "Look for mods you already have in this folder?", parent=root):
@@ -3669,6 +3781,27 @@ def run_gui(engine):
             ttk.Button(end, text="Remove token", command=remove).pack(side="left")
         run_dialog(d)
 
+    def offer_move():
+        """Mods installed before the folder settings changed can follow them."""
+        st = engine.settings
+        now = [st[n] for n in ("game", "dlls", "plugins", "scripts", "loader")]
+        if busy["n"] or st.get("placed_for") == now:
+            return
+        wrong = engine.misplaced()
+        if wrong:
+            names = "\n".join(sorted(wrong)[:12]) + (f"\nand {len(wrong) - 12} more" if len(wrong) > 12 else "")
+            if messagebox.askyesno(APP, f"Your launcher uses {st['dlls']}, {st['plugins']} and {st['scripts']}, but "
+                                        f"these mods are in other folders:\n\n{names}\n\n"
+                                        "Move them to the right ones? Close the game first.", parent=root):
+                moved, problems = engine.move_misplaced()
+                say(f"Moved {moved} mod{'s' * (moved != 1)}")
+                refresh()
+                if problems:
+                    messagebox.showwarning(APP, "Some mods need a look:\n\n" + "\n\n".join(problems[:8]), parent=root)
+                    return      # ask again next time
+        st["placed_for"] = now
+        engine.save()
+
     def settings_dialog(tab="General"):
         d, outer = dialog("Settings")
         tabs = ttk.Notebook(outer)
@@ -3705,10 +3838,9 @@ def run_gui(engine):
         styles = ttk.Frame(f)
         styles.pack(fill="x", pady=(0, 12))
         ttk.Label(styles, text="Folder style").pack(side="left", padx=(0, 8))
-        for label, pre in (("root/mods (VODKA)", ""), ("root/bin/mods (LarpCity)", "bin/")):
-            ttk.Button(styles, text=label, command=lambda b=pre: use_style({
-                "dlls": b + "mods", "plugins": b + "plugins", "scripts": b + "scripts",
-                "loader": loader.get()})).pack(side="left", padx=(0, 8))
+        for label, in_bin in (("root/mods (VODKA)", False), ("root/bin/mods (Larp)", True)):
+            ttk.Button(styles, text=label, command=lambda b=in_bin: use_style(
+                style_folders(expand(game.get()), b))).pack(side="left", padx=(0, 8))
         for label, var in ((".dll mods and file replacements go in", dll), (".asi plugins go in", plug),
                            ("Lua and Luau scripts go in", scr),
                            ("Loader files like dinput8.dll go in (. means the root folder)", loader)):
@@ -3764,9 +3896,11 @@ def run_gui(engine):
             fresh = game.get().strip() and game.get().strip() != st["game"]
             st.update(game=game.get().strip(), plugins=plug.get().strip() or "plugins",
                       scripts=scr.get().strip() or "scripts",
-                      dlls=dll.get().strip() or "mods", loader=loader.get().strip() or ".", check_on_start=start.get())
+                      dlls=dll.get().strip() or "mods", loader=loader.get().strip() or ".", check_on_start=start.get(),
+                      style_checked=True)
             engine.save()
             d.destroy()
+            offer_move()
             if fresh and not busy["n"] and messagebox.askyesno(
                     APP, "Look for mods you already have in this folder?", parent=root):
                 scan()
@@ -4005,8 +4139,12 @@ def run_gui(engine):
     root.after(80, pump)
     if not engine.settings["game"]:
         root.after(100, first_run)
-    elif engine.settings["check_on_start"]:
-        root.after(300, check_all)
+    else:
+        def begin():
+            offer_move()
+            if engine.settings["check_on_start"]:
+                check_all()
+        root.after(300, begin)
     if engine.settings["check_on_start"]:
         root.after(600, check_app)
     root.after(5000, clear_old_updates)
