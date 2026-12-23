@@ -1,0 +1,3180 @@
+#!/usr/bin/env python3
+"""GTA 6 Mod Manager - finds, installs and updates mods hosted on GitHub.
+
+Runs on Windows and Linux. From source it needs Python 3.9+ with Tk and nothing else.
+It never runs anything it downloads. It only copies files.
+
+Optional: add a GitHub token (in Settings, or as GITHUB_TOKEN) to raise the limit
+from 60 checks an hour to 5,000.
+"""
+import difflib
+import fnmatch
+import hashlib
+import html
+import io
+import json
+import os
+import queue
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+import zipfile
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path, PurePosixPath
+
+APP = "GTA 6 Mod Manager"
+VERSION = "0.10.0"
+API = "https://api.github.com"
+WINDOWS = os.name == "nt"
+MAX_UNPACKED = 20 * 1024 ** 3
+SCAN_RELEASES = 10                  # how many versions back a scan compares
+SCAN_WORKERS = 8                    # mods identified at the same time
+SCAN_FILE_LIMIT = 150 * 1024 ** 2   # skip bigger downloads while scanning
+SCAN_TOTAL_LIMIT = 600 * 1024 ** 2
+
+FROZEN = getattr(sys, "frozen", False)      # running as the .exe or the Linux program
+
+# The folder keeps its original name so lists made with earlier versions still work.
+if WINDOWS:
+    DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "GTA6ModUpdater"
+else:
+    DATA = Path.home() / ".local/share/gta6-mod-updater"
+
+# To carry everything on a USB stick, make this folder next to the program.
+if (_beside := Path(sys.executable if FROZEN else __file__).resolve().parent / "GTA6ModManager-data").is_dir():
+    DATA = _beside
+
+if FROZEN and not WINDOWS:
+    # The Linux program brings its own libraries. Use the system's certificates, and don't
+    # push our libraries onto the browser or file manager when we open one.
+    for _ca in ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+                "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"):
+        if "SSL_CERT_FILE" not in os.environ and os.path.isfile(_ca):
+            os.environ["SSL_CERT_FILE"] = _ca
+    if os.path.isfile("/etc/fonts/fonts.conf"):
+        os.environ.setdefault("FONTCONFIG_FILE", "/etc/fonts/fonts.conf")
+
+
+def open_outside(target):
+    """Open a web page or folder with the system's own program."""
+    if WINDOWS:
+        os.startfile(target)
+        return
+    env = dict(os.environ)
+    if FROZEN:
+        before = env.pop("LD_LIBRARY_PATH_ORIG", "")
+        env.pop("LD_LIBRARY_PATH", None)
+        if before:
+            env["LD_LIBRARY_PATH"] = before
+    try:
+        subprocess.Popen(["xdg-open", str(target)], env=env, start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        webbrowser.open(str(target) if "://" in str(target) else Path(target).as_uri())
+
+CONFIG_EXT = {".ini", ".cfg", ".toml", ".conf", ".json", ".yaml", ".yml"}
+SCRIPT_EXT = {".luau", ".lua"}
+PLUGIN_EXT = {".asi"} if WINDOWS else {".asi", ".so"}
+RUNNABLE_EXT = {".exe", ".bat", ".cmd", ".ps1", ".sh", ".msi", ".vbs", ".py"}
+KNOWN_DIRS = {"plugins", "scripts", "mods"}
+# Windows only loads these from beside the game's .exe, so they never go in plugins.
+PROXY_DLLS = {"dinput8", "dinput", "dsound", "dxgi", "d3d11", "d3d12", "d3d9", "version", "winmm",
+              "winhttp", "wininet", "xinput1_1", "xinput1_2", "xinput1_3", "xinput1_4",
+              "xinput9_1_0", "bink2w64", "vorbisfile", "msacm32", "msvfw32"}
+DEV_DIRS = {"src", "source", "docs", "doc", "tools", "tests", "test",
+            "examples", "include", "sdk", "build"}
+DOC_RE = re.compile(r"^(readme|licen[cs]es?|changelog|changes|credits|notice|authors|copying|"
+                    r"install|third.?party)(?![a-z])", re.I)
+DOC_EXT = {"", ".txt", ".md", ".pdf", ".rtf", ".html", ".rst", ".url"}
+OFF = ".disabled"
+
+LAYOUTS = {
+    "auto": "Automatic (sort files by type, ask about the rest)",
+    "asis": "Copy everything into the root folder",
+    "folder": "Copy everything into one folder",
+    "download": "Only download, I'll install it myself",
+}
+
+
+class AppError(Exception):
+    """A problem worth showing to the user as-is."""
+
+
+class NeedsAssetChoice(AppError):
+    def __init__(self, assets):
+        super().__init__("This release has several downloads. Pick one with Install / Update.")
+        self.assets = assets
+
+
+# --------------------------------------------------------------- GitHub ----
+
+def parse_repo(text):
+    text = text.strip()
+    text = re.sub(r"^(https?://)?(www\.)?github\.com/", "", text, flags=re.I)
+    text = re.split(r"[?#]", text)[0]
+    parts = [p for p in text.split("/") if p]
+    if len(parts) >= 2:
+        owner, name = parts[0], re.sub(r"\.git$", "", parts[1])
+        if (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", owner)
+                and re.fullmatch(r"[A-Za-z0-9._-]+", name) and name not in (".", "..")):
+            return f"{owner}/{name}"
+    raise AppError("That isn't a GitHub repo. Use owner/name or paste the repo's link.")
+
+
+TOKEN = {"saved": "", "rejected": False}    # held in memory while the app runs
+TOKEN_PAGE = "https://github.com/settings/personal-access-tokens/new"
+
+
+def github_token():
+    return "" if TOKEN["rejected"] else TOKEN["saved"] or os.environ.get("GITHUB_TOKEN", "").strip()
+
+
+def api_open(path, token):
+    req = urllib.request.Request(API + path, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": f"GTA6ModManager/{VERSION}"})
+    if token:
+        # "Unredirected" means it is never passed on if GitHub points us at another site.
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def api_get(path):
+    token = github_token()
+    try:
+        try:
+            return api_open(path, token)
+        except urllib.error.HTTPError as e:
+            if e.code != 401 or not token:
+                raise
+            TOKEN["rejected"] = True    # expired or deleted: carry on without it
+            return api_open(path, "")
+    except urllib.error.HTTPError as e:
+        if e.code == 451:
+            raise AppError("Taken down (DMCA)") from None
+        if e.code == 404:
+            raise AppError("Repo deleted, renamed or private") from None
+        if e.code in (403, 429):
+            if e.headers.get("X-RateLimit-Remaining") == "0":
+                reset = int(e.headers.get("X-RateLimit-Reset") or time.time())
+                raise AppError("GitHub limit hit, retry after "
+                               + datetime.fromtimestamp(reset).strftime("%H:%M")) from None
+            raise AppError("GitHub refused access") from None
+        raise AppError(f"GitHub error {e.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise AppError("Can't reach GitHub") from None
+    except ValueError:
+        raise AppError("GitHub sent an unreadable reply") from None
+
+
+def check_token(token):
+    """Raise AppError unless GitHub accepts the token. Uses none of the hourly limit."""
+    if not re.fullmatch(r"(github_pat_|gh[a-z]_)[A-Za-z0-9_]{20,250}", token):
+        raise AppError("That doesn't look like a GitHub token. It should start with github_pat_ or ghp_. "
+                       "Don't enter your password here.")
+    try:
+        api_open("/rate_limit", token)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise AppError("GitHub didn't accept that token. Check you copied all of it and that it "
+                           "hasn't expired.") from None
+        raise AppError(f"GitHub couldn't check the token (error {e.code}). Try again later.") from None
+    except (OSError, ValueError):
+        raise AppError("Can't reach GitHub to check the token. Check your connection.") from None
+
+
+def windows_crypt(data, lock):
+    """Encrypt or decrypt with the key Windows keeps for this user account."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_char))]
+    buf, out = ctypes.create_string_buffer(data, len(data)), Blob()
+    src = Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+    fn = crypt.CryptProtectData if lock else crypt.CryptUnprotectData
+    fn.restype = wintypes.BOOL
+    fn.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                   ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+    if not fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)):
+        raise OSError("Windows couldn't encrypt or decrypt the token")
+    try:
+        return ctypes.string_at(out.data, out.size)
+    finally:
+        free = ctypes.WinDLL("kernel32").LocalFree
+        free.argtypes, free.restype = [ctypes.c_void_p], ctypes.c_void_p
+        free(ctypes.cast(out.data, ctypes.c_void_p))
+
+
+def fetch_releases(repo):
+    """All recent releases, newest first."""
+    found = [r for r in api_get(f"/repos/{repo}/releases?per_page=30") if not r.get("draft")]
+    found.sort(key=lambda r: r.get("published_at") or "", reverse=True)
+    return [{
+        "kind": "release", "id": rel["tag_name"], "pre": rel["prerelease"],
+        "label": rel["tag_name"] + (" (pre)" if rel["prerelease"] else ""),
+        "date": rel.get("published_at") or "", "notes": rel.get("body") or "",
+        "url": rel["html_url"],
+        "assets": [{"id": a["id"], "name": a["name"], "size": a["size"],
+                    "url": a["browser_download_url"], "digest": a.get("digest")}
+                   for a in rel["assets"] if a.get("state", "uploaded") == "uploaded"],
+        "source": rel.get("zipball_url"),
+    } for rel in found]
+
+
+def fetch_latest(repo, prerelease=False, releases=None):
+    """Newest release, or newest commit when the repo has no releases."""
+    releases = fetch_releases(repo) if releases is None else releases
+    if releases:
+        stable = [r for r in releases if not r["pre"]]
+        return (releases if prerelease or not stable else stable)[0]
+    commits = api_get(f"/repos/{repo}/commits?per_page=1")
+    if not commits:
+        raise AppError("Repo is empty")
+    c = commits[0]
+    return {"kind": "commit", "id": c["sha"], "label": c["sha"][:7],
+            "date": c["commit"]["committer"]["date"], "url": c["html_url"], "assets": [],
+            "notes": "This repo has no releases, so its latest commit is tracked.\n\n"
+                     + c["commit"]["message"],
+            "source": f"{API}/repos/{repo}/zipball/{c['sha']}"}
+
+
+def score_asset(name):
+    n = name.lower()
+    if re.search(r"\.(sha\d*|sig|asc|md5|txt|json|vsix|pdb|elf|deb|rpm|appimage|dmg)$", n):
+        return -1
+    if re.search(r"macos|darwin|android|ps5|arm64|symbols|source|(?<![a-z])(sdk|src)(?![a-z])", n):
+        return 0
+    if WINDOWS and "linux" in n:
+        return 0
+    score = 1
+    if n.endswith((".zip", ".asi", ".luau", ".lua") + (() if WINDOWS else (".tar.gz", ".tgz", ".tar.xz", ".so"))):
+        score += 2
+    if re.search(r"(?<![a-z])(win(dows)?|linux)(?![a-z])", n):      # on Linux both can be right, so ask
+        score += 1
+    return score
+
+
+def asset_pattern(name):
+    """Turn a file name into a pattern that still matches the next version."""
+    return re.sub(r"\d+(?:[._]\d+)*", "*", name.replace("[", "?").replace("]", "?"))
+
+
+def choose_asset(latest, pattern=""):
+    if latest["kind"] == "commit" or not latest["assets"]:
+        return {"id": latest["id"], "name": f"source-{latest['id'][:12]}.zip".replace("/", "-"),
+                "size": 0, "url": latest["source"], "digest": None}
+    assets = latest["assets"]
+    if pattern:
+        hits = [a for a in assets if fnmatch.fnmatch(a["name"].lower(), pattern.lower())]
+        if len(hits) == 1:
+            return hits[0]
+        if hits:
+            raise NeedsAssetChoice(hits)
+    scored = [(score_asset(a["name"]), a) for a in assets]
+    usable = [(s, a) for s, a in scored if s >= 0]
+    if not usable:
+        raise NeedsAssetChoice(assets)
+    best = max(s for s, _ in usable)
+    top = [a for s, a in usable if s == best]
+    if len(top) == 1 and not pattern and best > 0:
+        return top[0]
+    raise NeedsAssetChoice([a for _, a in usable])
+
+
+def download(asset, folder, progress=lambda done, total: None):
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", asset["name"]).strip(". ") or "download"
+    dest = Path(folder) / name
+    sha, done = hashlib.sha256(), 0
+    try:
+        req = urllib.request.Request(asset["url"], headers={"User-Agent": f"GTA6ModManager/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=30) as r, open(dest, "wb") as f:
+            total = int(r.headers.get("Content-Length") or asset["size"] or 0)
+            while chunk := r.read(1 << 18):
+                f.write(chunk)
+                sha.update(chunk)
+                done += len(chunk)
+                progress(done, total)
+    except urllib.error.HTTPError as e:
+        raise AppError(f"Download failed (error {e.code})") from None
+    except (urllib.error.URLError, TimeoutError, ConnectionError):
+        raise AppError("Download failed. Check your connection.") from None
+    if asset["size"] and done != asset["size"]:
+        raise AppError("Download was cut short. Try again.")
+    digest = asset.get("digest") or ""
+    if digest.startswith("sha256:") and digest[7:].lower() != sha.hexdigest():
+        raise AppError("The download doesn't match GitHub's checksum, so it wasn't installed.")
+    return dest
+
+
+# ------------------------------------------------------------- archives ----
+
+def safe_rel(name):
+    """Clean relative path, or None if the entry must not be written."""
+    name = name.replace("\\", "/")
+    if name.startswith("/") or ":" in name or "\x00" in name:
+        raise AppError("Archive contains an unsafe path, so nothing was installed.")
+    parts = [p for p in name.split("/") if p not in ("", ".")]
+    if ".." in parts:
+        raise AppError("Archive contains an unsafe path, so nothing was installed.")
+    return PurePosixPath(*parts) if parts else None
+
+
+def unpack(archive, dest):
+    """Extract into dest. Returns False when the file isn't a supported archive."""
+    low, total = archive.name.lower(), 0
+
+    def write(rel, src, size):
+        nonlocal total
+        total += size
+        if total > MAX_UNPACKED:
+            raise AppError("Archive unpacks to more than 20 GB, so it was refused.")
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with src, open(target, "wb") as f:
+            shutil.copyfileobj(src, f, 1 << 20)
+
+    try:
+        if low.endswith(".zip"):
+            with zipfile.ZipFile(archive) as z:
+                for i in z.infolist():
+                    is_link = (i.external_attr >> 16) & 0o170000 == 0o120000
+                    rel = safe_rel(i.filename)
+                    if rel and not i.is_dir() and not is_link:
+                        write(rel, z.open(i), i.file_size)
+            return True
+        if low.endswith((".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar")):
+            with tarfile.open(archive) as t:
+                for m in t:
+                    rel = safe_rel(m.name)
+                    if rel and m.isfile():
+                        write(rel, t.extractfile(m), m.size)
+            return True
+    except (zipfile.BadZipFile, tarfile.TarError, EOFError, RuntimeError, NotImplementedError):
+        raise AppError("The archive is damaged or password-protected.") from None
+    return False
+
+
+# --------------------------------------------------------- install plans ----
+
+def expand(text):
+    return Path(os.path.expandvars(os.path.expanduser(text)))
+
+
+def detect_style(root):
+    """Folder names for this launcher: root/mods (VODKA style) or root/bin/mods (LarpCity style)."""
+    root = Path(root)
+    plain = any((root / d).is_dir() for d in KNOWN_DIRS)
+    in_bin = any((root / "bin" / d).is_dir() for d in KNOWN_DIRS)
+    pre = "bin/" if in_bin and not plain else ""
+    # Windows only loads loader files from beside the .exe.
+    beside = pre and not any(root.glob("*.exe")) and any((root / "bin").glob("*.exe"))
+    return {"dlls": pre + "mods", "plugins": pre + "plugins", "scripts": pre + "scripts",
+            "loader": "bin" if beside else "."}
+
+
+def folders(settings):
+    if not settings.get("game"):
+        raise AppError("Choose your launcher's folder in Settings first.")
+    game = expand(settings["game"])
+    if not game.is_dir():
+        raise AppError(f"The launcher folder doesn't exist:\n{game}")
+
+    def inside(name, default):
+        """A folder under the root, matching existing names whatever their capitals (for Linux)."""
+        at = game
+        for part in expand(settings.get(name) or default).parts:
+            nxt = at / part
+            if not WINDOWS and not nxt.exists() and at.is_dir():
+                nxt = next((c for c in at.iterdir() if c.name.lower() == part.lower()), nxt)
+            at = nxt
+        return at
+    mods = inside("dlls", "mods")
+    return {"game": game, "root": game, "mods": mods, "dlls": mods,
+            "plugins": inside("plugins", "plugins"),
+            "scripts": inside("scripts", "scripts"),
+            "loader": inside("loader", ".")}
+
+
+def strip_wrapper(files):
+    """Drop 'ModName-1.2/' style folders that wrap a whole archive."""
+    base = PurePosixPath()
+    while files and all(len(f.parts) > 1 for f in files):
+        tops = {f.parts[0] for f in files}
+        if len(tops) != 1 or next(iter(tops)).lower() in KNOWN_DIRS:
+            break
+        top = tops.pop()
+        base /= top
+        files = [f.relative_to(top) for f in files]
+    return base, files
+
+
+def rule_key(rel):
+    """Paths compare without version numbers, so choices survive updates."""
+    return re.sub(r"v?\d+(\.\d+)+", "#", rel.lower())
+
+
+def find_rule(rel, rules):
+    """The user's choice for a file: (destination, path below it) or None. Closest wins."""
+    parts = rel.split("/")
+    for n in range(len(parts), 0, -1):
+        key = rule_key("/".join(parts[:n])) + ("" if n == len(parts) else "/")
+        if key in rules:
+            return rules[key], "/".join(parts[n - 1:])   # folders keep their own name
+    return None
+
+
+def set_items(plan):
+    plan["items"] = [(e["src"], e["dest"]) for e in plan["entries"] if e["dest"]]
+    plan["ask"] = [e["rel"] for e in plan["entries"] if e["why"] == "ask"]
+    return plan
+
+
+def make_plan(stage, mod, settings, rules=None, source=False):
+    """Decide where every file goes.
+
+    Each entry has a "why": auto (recognised), rule (user chose), ask (user should
+    choose) or skip (readme, licence and so on).
+    """
+    stage = Path(stage)
+    found = [PurePosixPath(p.relative_to(stage).as_posix()) for p in stage.rglob("*") if p.is_file()]
+    base, files = strip_wrapper(sorted(found))
+    plan = {"mode": "install", "entries": [], "note": ""}
+    layout = mod.get("layout", "auto")
+    rules = mod.get("rules", {}) if rules is None else rules
+    if layout == "download":
+        plan["mode"] = "download"
+        return set_items(plan)
+    where = folders(settings)
+
+    def kind_of(f):
+        ext = f.suffix.lower()
+        return "plugins" if ext in PLUGIN_EXT else "scripts" if ext in SCRIPT_EXT else None
+
+    def is_doc(f):
+        return (any(p.startswith(".") for p in f.parts) or f.suffix.lower() == ".md"
+                or (f.suffix.lower() in DOC_EXT and any(DOC_RE.match(p) for p in f.parts))
+                or (source and len(f.parts) > 1 and f.parts[0].lower() in DEV_DIRS))
+
+    def unsure(f):
+        return (f.suffix.lower() in RUNNABLE_EXT | {".pdb", ".lib"}
+                or (len(f.parts) > 1 and f.parts[0].lower() in DEV_DIRS))
+
+    def known_index(f):
+        return next((i for i, p in enumerate(f.parts[:-1]) if p.lower() in KNOWN_DIRS), None)
+
+    loose = [f for f in files if not is_doc(f) and not unsure(f) and known_index(f) is None]
+    anchors = {}
+    for f in loose:
+        if kind := kind_of(f):
+            if anchors.get(f.parent) != "plugins":
+                anchors[f.parent] = kind
+    proxies = {(f.parent, f.stem.lower()) for f in loose
+               if f.suffix.lower() == ".dll" and f.stem.lower() in PROXY_DLLS}
+
+    def beside_exe(f):
+        return (f.parent, f.stem.lower()) in proxies and f.suffix.lower() in CONFIG_EXT | {".dll"}
+    if not anchors:
+        anchors = {f.parent: "dlls" for f in loose
+                   if f.suffix.lower() == ".dll" and not beside_exe(f)}
+
+    names = {f.name.lower() for f in files}
+
+    def loader_place(f):
+        """VISE's core sits in the root. ViceHook keeps its plugins beside ViceHook.dll in mods."""
+        name = f.name.lower()
+        if names & VISE_FILES:
+            core = {"vise_core.dll", "vice_core.dll", "vicehook.dll", "vicehook.ini", "vise.ini"}
+            return where["loader"] / f.name if name in core else None
+        if "vicehook.dll" in names and name in VICEHOOK_FILES | {"vicehook.dll", "vicehook.ini", "vicemenu.ini"}:
+            return where["mods"] / f.name
+        return None
+
+    def automatic(f):
+        if layout == "asis":
+            return where["root"] / f
+        if layout == "folder":
+            return where["root"] / expand(mod.get("folder") or "mods") / f
+        if unsure(f):
+            return None
+        i = known_index(f)
+        if i is not None:
+            return where[f.parts[i].lower()].joinpath(*f.parts[i + 1:])
+        if place := loader_place(f):
+            return place
+        if beside_exe(f):
+            return where["loader"] / f.name
+        # The outermost folder that holds mod files keeps its inner layout.
+        for parent in reversed(f.parents):
+            if parent in anchors:
+                return where[kind_of(f) or anchors[parent]] / f.relative_to(parent)
+        return None
+
+    for f in files:
+        rel, dest = str(f), None
+        rule = find_rule(rel, rules)
+        if rule:
+            why, (target, below) = "rule", rule
+            if target != "ignore":
+                dest = (where["root"] / expand(target[5:]) if target.startswith("path:")
+                        else where[target]) / below
+        elif is_doc(f) and layout == "auto":
+            why = "skip"
+        else:
+            dest = automatic(f)
+            why = "auto" if dest else "ask"
+        plan["entries"].append({"rel": rel, "src": stage / base / f, "dest": dest, "why": why})
+    set_items(plan)
+    if any(Path(x).suffix.lower() in RUNNABLE_EXT for x in plan["ask"]):
+        plan["note"] = "This mod has an installer or program that may need extra steps. Choose where its " \
+                       "files go, or just download them and follow the author's instructions."
+    elif plan["ask"]:
+        plan["note"] = "Some files weren't recognised. Choose where they go, or ignore them."
+    return plan
+
+
+# ------------------------------------------------- finding existing mods ----
+
+# Code libraries whose links turn up inside mods but aren't the mod itself.
+LIBRARY_OWNERS = {"ocornut", "tsudakageyu", "nlohmann", "gabime", "fmtlib", "luau-lang", "microsoft",
+                  "google", "madler", "boostorg", "rust-lang", "llvm", "curl", "openssl", "facebook",
+                  "nothings", "lua", "luajit", "zyantific", "cursey", "khronosgroup", "gpuopen-librariesandsdks"}
+SCAN_SCRIPT_EXT = SCRIPT_EXT | {".js", ".cs"}
+# Loaders and PC layers that may keep mods in AppData instead of the game folder.
+APPDATA_NAMES = ("victory", "vicehook", "vodka", "larp", "larpcity", "darner", "vise")
+SKIP_DIRS = {"node_modules", ".git", ".versions"}
+
+# Files that belong to the two common loaders. Names are compared in lower case.
+VISE, VICEHOOK = "letilav0/VISE", "0x000NULL/vicehook"
+VISE_FILES = {"vise_core.dll", "vice_core.dll", "vise-luau.asi", "vise-menu.asi", "vise-textures.asi",
+              "vise-vfs.asi", "vise-console.asi", "vise-mnk.asi"}
+VICEHOOK_FILES = {"vicemenu.asi", "vicelua.asi", "viceluau.asi", "vicejs.asi", "vicemodsdk.asi"}
+SHARED_FILES = {"vicehook.dll", "hello.asi"}    # VISE ships these too, so the other files decide
+LOADER_FILES = VISE_FILES | VICEHOOK_FILES | {"vicehook.dll"}
+GENERIC_NAMES = {"main", "init", "index", "script", "mod", "plugin", "menu", "trainer", "loader", "test"}
+LINK_RE = re.compile(rb"github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)", re.I)
+
+
+def squash(name):
+    name = re.sub(r"[-_ ]?v?\d+(\.\d+)+$", "", name)
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def similar(a, b):
+    a, b = squash(a), squash(b)
+    if min(len(a), len(b)) < 4:
+        return a == b
+    return a in b or b in a or difflib.SequenceMatcher(None, a, b).ratio() >= 0.8
+
+
+# Words many unrelated mods start with, so sharing one means nothing.
+COMMON_WORDS = {"vice", "vise", "gta6", "gtavi", "better", "custom", "simple", "super", "real", "realistic",
+                "enhanced", "improved", "extra", "auto", "native", "local", "open", "scripthook", "city"}
+
+
+def same_mod_name(a, b):
+    """Stricter than similar(): do two file names look like parts of one mod?"""
+    first = [re.split(r"[-_. ]+", x.lower())[0] for x in (a, b)]
+    if first[0] == first[1] and len(first[0]) >= 4 and first[0] not in COMMON_WORDS | GENERIC_NAMES:
+        return True
+    a, b = sorted((squash(a), squash(b)), key=len)
+    if len(a) < 4 or a in COMMON_WORDS | GENERIC_NAMES:
+        return False
+    return b.startswith(a) or difflib.SequenceMatcher(None, a, b).ratio() >= 0.88
+
+
+def row_stem(row):
+    return Path(row["name"]).stem if row["files"][0].name == row["name"] else row["name"]
+
+
+def loader_repos(name, present):
+    """Repos a loader file may come from, most likely first. present: every file name found."""
+    name = name.lower()
+    vise = bool(present & (VISE_FILES | {"vise.ini", "vise.log"}))
+    if name in VISE_FILES:
+        return [VISE]
+    if name in VICEHOOK_FILES:
+        return [VICEHOOK]
+    if name == "vicehook.dll":
+        if present & VICEHOOK_FILES or not vise:
+            return [VICEHOOK] + [VISE] * vise
+        return [VISE, VICEHOOK]
+    return [VISE] if name == "hello.asi" and vise else []
+
+
+def links_in(data):
+    """GitHub repos mentioned in a file's contents, in order, minus known libraries."""
+    hits = LINK_RE.findall(data)
+    wide, at = "github.com/".encode("utf-16-le"), -1
+    while (at := data.find(wide, at + 1)) >= 0:
+        text = data[at:at + 300].decode("utf-16-le", "ignore").encode("ascii", "replace")
+        if m := LINK_RE.match(text):
+            hits.append(m.groups())
+    out = []
+    for owner, name in hits:
+        owner, name = owner.decode(), re.sub(r"\.git$", "", name.decode().rstrip("."))
+        if name and owner.lower() not in LIBRARY_OWNERS and f"{owner}/{name}" not in out:
+            out.append(f"{owner}/{name}")
+    return out
+
+
+class RemoteFile(io.RawIOBase):
+    """Reads parts of a file on the web, so a zip's file list needs no full download."""
+
+    def __init__(self, url):
+        self.url, self.at, self.tail, self.tail_at = url, 0, b"", 0
+        self.tail = self._get("bytes=-65536")
+        self.tail_at = self.size - len(self.tail)
+
+    def _get(self, span):
+        req = urllib.request.Request(self.url, headers={
+            "User-Agent": f"GTA6ModManager/{VERSION}", "Range": span})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            if r.status != 206:
+                raise OSError("server sends whole files only")
+            self.url = r.geturl()       # skip the redirect next time
+            self.size = int(r.headers["Content-Range"].rsplit("/", 1)[1])
+            return r.read()
+
+    def seekable(self):
+        return True
+
+    readable = seekable
+
+    def tell(self):
+        return self.at
+
+    def seek(self, offset, whence=0):
+        self.at = offset + (0, self.at, self.size)[whence]
+        return self.at
+
+    def read(self, n=-1):
+        end = self.size if n is None or n < 0 else min(self.at + n, self.size)
+        if end <= self.at:
+            return b""
+        if self.at >= self.tail_at:
+            data = self.tail[self.at - self.tail_at:end - self.tail_at]
+        else:
+            data = self._get(f"bytes={self.at}-{end - 1}")
+        self.at += len(data)
+        return data
+
+
+def zip_listing(source):
+    """{path: [size, checksum]} for a zip, read from its index only."""
+    with zipfile.ZipFile(source) as z:
+        return {str(rel): [i.file_size, i.CRC] for i in z.infolist()
+                if not i.is_dir() and (rel := safe_rel(i.filename))}
+
+
+def search_repos(name):
+    q = urllib.parse.quote(f"{name} in:name")
+    found = api_get(f"/search/repositories?q={q}&per_page=20").get("items", [])
+    about = re.compile(r"gta|grand theft|vicehook|\bvise\b|leonida|script ?hook", re.I)
+    return [i["full_name"] for i in found if similar(i["name"], name) and about.search(
+        " ".join([i["full_name"], i.get("description") or "", *(i.get("topics") or [])]))][:3]
+
+
+# ------------------------------------------------------ store and engine ----
+
+def sha_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def off(path):
+    """The name a file has while its mod is disabled."""
+    return Path(str(path) + OFF)
+
+
+def actual(path):
+    """Where a file really is right now: its normal name or its .disabled one."""
+    return Path(path) if Path(path).is_file() or not off(path).is_file() else off(path)
+
+
+def switchable(f):
+    # Settings files keep their name, so edits still work while a mod is off.
+    return Path(f["path"]).suffix.lower() not in CONFIG_EXT
+
+
+def norm(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def copy_into(src, dest):
+    """Copy via a temp name so a crash never leaves half a file."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".gta6mu-tmp")
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+SEARCH_TIMES = []       # when recent GitHub searches were made
+
+
+class Engine:
+    """All state and file work. Knows nothing about the window."""
+
+    def __init__(self, data=DATA):
+        self.data = Path(data)
+        self.data.mkdir(parents=True, exist_ok=True)
+        self.file = self.data / "state.json"
+        self.lock = threading.RLock()
+        self.settings = {"game": "", "plugins": "plugins", "scripts": "scripts", "dlls": "mods", "loader": ".",
+                         "extra": [],
+                         "check_on_start": True}
+        self.mods = {}
+        self.cache = {"files": {}, "zips": {}, "search": {}}
+        if self.file.exists():
+            try:
+                saved = json.loads(self.file.read_text("utf-8"))
+                self.settings.update(saved["settings"])
+                self.mods = saved["mods"]
+            except (ValueError, KeyError, TypeError):
+                shutil.copy(self.file, self.data / f"state-damaged-{int(time.time())}.json")
+        names = ("plugins", "scripts", "dlls", "loader")
+        if self.settings["game"] and [self.settings[n] for n in names] == ["plugins", "scripts", "mods", "."]:
+            self.settings.update(detect_style(expand(self.settings["game"])))
+        self._unpark()
+        self._load_token()
+
+    # The token has its own file, so state.json stays safe to share when asking for help.
+    def _load_token(self):
+        TOKEN.update(saved="", rejected=False)
+        try:
+            data = (self.data / "github-token.dat").read_bytes()
+            TOKEN["saved"] = (windows_crypt(data, False) if WINDOWS else data).decode("ascii")
+        except (OSError, ValueError):
+            pass    # none saved, or copied from another PC where it can't be unlocked
+
+    def save_token(self, token):
+        """Store the token for this user on this PC only. An empty one removes it."""
+        path = self.data / "github-token.dat"
+        try:
+            if token:
+                data = token.encode("ascii")
+                tmp = path.with_suffix(".tmp")
+                tmp.unlink(missing_ok=True)
+                with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                    f.write(windows_crypt(data, True) if WINDOWS else data)
+                os.replace(tmp, path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as e:
+            raise AppError(f"Couldn't save the token: {e}") from None
+        TOKEN.update(saved=token, rejected=False)
+
+    def _unpark(self):
+        """Versions before 1.5 moved disabled mods away. Put them back as .disabled files."""
+        for repo, mod in self.mods.items():
+            park = self.dir_for(repo, "disabled")
+            if mod["enabled"] or not mod["installed"] or not park.is_dir():
+                continue
+            try:
+                for i, f in enumerate(mod["installed"]["files"]):
+                    if (park / str(i)).is_file():
+                        copy_into(park / str(i), off(f["path"]) if switchable(f) else f["path"])
+                shutil.rmtree(park, ignore_errors=True)
+            except OSError:
+                pass    # the parked copies stay put, so this is retried next time
+
+    def save(self):
+        with self.lock:
+            tmp = self.file.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"settings": self.settings, "mods": self.mods}, indent=1), "utf-8")
+            os.replace(tmp, self.file)
+
+    def dir_for(self, repo, *parts):
+        clean = [re.sub(r'[\\/:*?"<>|]', "_", p).strip(". ") or "_" for p in parts]
+        return self.data.joinpath("mods", repo.lower().replace("/", "__"), *clean)
+
+    # tracking
+    def add(self, text):
+        repo = parse_repo(text)
+        with self.lock:
+            if any(r.lower() == repo.lower() for r in self.mods):
+                raise AppError(f"{repo} is already on your list.")
+            self.mods[repo] = {"repo": repo, "prerelease": False, "pattern": "", "layout": "auto",
+                               "folder": "", "rules": {}, "fetched": None, "enabled": True, "latest": None, "installed": None,
+                               "previous": None, "skip": None, "error": None}
+            self.save()
+        return repo
+
+    def check(self, repo):
+        mod = self.mods[repo]
+        try:
+            latest, error = fetch_latest(repo, mod["prerelease"]), None
+        except AppError as e:
+            latest, error = mod["latest"], str(e)
+        except (KeyError, TypeError, IndexError):
+            latest, error = mod["latest"], "GitHub sent an unexpected reply"
+        with self.lock:
+            mod["latest"], mod["error"] = latest, error
+            self.save()
+
+    def status(self, repo):
+        """(code, text) shown in the table."""
+        m = self.mods[repo]
+        inst, latest = m["installed"], m["latest"]
+        if m["error"]:
+            return "error", m["error"]
+        if not latest:
+            return "unknown", "Not checked yet"
+        if not inst:
+            return "new", "Not installed"
+        tail = "" if m["enabled"] else " (disabled)"
+        got = m.get("fetched")
+        if got and got["id"] == latest["id"] and inst["id"] != latest["id"]:
+            return "got", "Downloaded, install it yourself"
+        if inst["id"] == "?" and m["skip"] != latest["id"]:
+            return "unsure", "Version unknown" + tail
+        if inst["id"] != latest["id"]:
+            if m["skip"] == latest["id"]:
+                return "ok", "Skipping " + latest["label"] + tail
+            if latest["date"] >= inst["date"]:
+                return "update", "Update available" + tail
+        elif inst.get("asset_id") and latest["assets"] \
+                and inst["asset_id"] not in [a["id"] for a in latest["assets"]]:
+            return "update", "Re-uploaded by author" + tail
+        if not m["enabled"]:
+            return "off", "Disabled"
+        return "ok", "Up to date" if inst["files"] or not inst.get("download") else "Downloaded"
+
+    def owner_of(self, path, but=None):
+        n = norm(path)
+        for r, m in self.mods.items():
+            if r != but and m["installed"] and any(norm(f["path"]) == n for f in m["installed"]["files"]):
+                return r
+        return None
+
+    # installing
+    def prepare(self, repo, asset=None, progress=lambda d, t: None):
+        """Download and plan. Nothing in the game folder changes yet."""
+        mod = self.mods[repo]
+        latest = mod["latest"]
+        if not latest:
+            raise AppError(mod["error"] or "Check for updates first.")
+        if mod["layout"] != "download":
+            folders(self.settings)
+        asset = asset or choose_asset(latest, mod["pattern"])
+        tmp = Path(tempfile.mkdtemp(prefix="work-", dir=self.data))
+        try:
+            got = download(asset, tmp, progress)
+            stage = tmp / "files"
+            stage.mkdir()
+            if not unpack(got, stage):
+                shutil.copy(got, stage / got.name)
+            plan = {"repo": repo, "tmp": tmp, "stage": stage, "asset": asset, "latest": latest,
+                    "source": asset["url"] == latest["source"]}
+            self.replan(plan, None)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        return plan
+
+    def replan(self, plan, rules):
+        """Work out destinations again, for example after the user changed one."""
+        mod = self.mods[plan["repo"]]
+        plan.update(make_plan(plan["stage"], mod, self.settings, rules, plan["source"]))
+        if mod["installed"] and mod["installed"].get("adopted") and mod["layout"] == "auto":
+            self._keep_places(plan, mod["installed"]["files"])
+        plan["conflicts"] = sorted({f"{Path(d).name} (from {o})" for _, d in plan["items"]
+                                    if (o := self.owner_of(d, but=plan["repo"]))})
+        return plan
+
+    @staticmethod
+    def _keep_places(plan, files):
+        """Update a mod that was found by scanning in the folder where it was found."""
+        def by_name(paths):
+            out = {}
+            for p in map(Path, paths):
+                if p.suffix.lower() in PLUGIN_EXT | SCRIPT_EXT | {".dll"}:
+                    out.setdefault(p.name.lower(), []).append(p)
+            return {n: ps[0] for n, ps in out.items() if len(ps) == 1}
+        old, new = by_name(f["path"] for f in files), by_name(
+            e["dest"] for e in plan["entries"] if e["why"] == "auto")
+        moves = {new[n].parent: old[n].parent for n in new if n in old}
+        for e in plan["entries"]:
+            if e["why"] != "auto":
+                continue
+            dest = Path(e["dest"])
+            exact = old.get(dest.name.lower()) if new.get(dest.name.lower()) == dest else None
+            base = next((p for p in dest.parents if p in moves), None)
+            e["dest"] = exact or (moves[base] / dest.relative_to(base) if base else dest)
+        set_items(plan)
+
+    def discard(self, plan):
+        shutil.rmtree(plan["tmp"], ignore_errors=True)
+
+    def apply(self, plan):
+        repo, latest = plan["repo"], plan["latest"]
+        mod = self.mods[repo]
+        was_off = False
+        try:
+            if plan["mode"] == "install" and plan["ask"]:
+                raise AppError("This version has files that need you to choose where they go. "
+                               "Select the mod and press Install / Update.")
+            if plan["mode"] == "install" and not plan["items"]:
+                raise AppError("There's nothing to install, because every file is ignored.")
+            if plan["conflicts"]:
+                raise AppError("These files belong to another mod you installed:\n"
+                               + "\n".join(plan["conflicts"][:10]))
+            record = {"id": latest["id"], "label": latest["label"], "date": latest["date"],
+                      "asset_id": plan["asset"]["id"], "files": []}
+            if mod["installed"] and mod["installed"].get("adopted"):
+                record["adopted"] = True
+            if plan["mode"] == "download":
+                out = self.dir_for(repo, "downloads", latest["label"])
+                shutil.rmtree(out, ignore_errors=True)
+                shutil.copytree(plan["stage"], out, copy_function=shutil.copyfile)
+                with self.lock:
+                    if mod["installed"] and mod["installed"]["files"]:
+                        mod["fetched"] = {"id": latest["id"], "path": str(out)}
+                    else:
+                        record["download"] = str(out)
+                        mod.update(installed=record, skip=None, enabled=True)
+                    self.save()
+                return f"Downloaded to {out}"
+            if mod["installed"] and not mod["enabled"]:
+                self.set_enabled(repo, True)
+                was_off = True
+            with self.lock:
+                return self._install(repo, mod, plan, record)
+        finally:
+            self.discard(plan)
+            if was_off:
+                self.set_enabled(repo, False)
+
+    def _install(self, repo, mod, plan, record):
+        old = mod["installed"]
+        old_files = {norm(f["path"]): f for f in (old["files"] if old else [])}
+        snap = self.dir_for(repo, f"backup-{time.time_ns()}")
+        snap.mkdir(parents=True)
+        kept, undo = [], []   # undo: (path, saved copy or None)
+        previous = dict(old, files=[]) if old else None
+
+        def save_copy(path):
+            copy = snap / str(len(undo))
+            if path.exists():
+                shutil.copyfile(path, copy)
+            else:
+                copy = None
+            undo.append((path, copy))
+            return copy
+
+        try:
+            new_paths = set()
+            for src, dest in plan["items"]:
+                key, dest = norm(dest), Path(dest)
+                if key in new_paths:
+                    raise AppError(f"Two files in this mod would both become {dest.name}.")
+                new_paths.add(key)
+                was, exists = old_files.get(key), dest.is_file()
+                entry = {"path": str(dest), "sha": sha_file(src), "original": was and was.get("original")}
+                current = sha_file(dest) if exists else None
+                copy = save_copy(dest)
+                if was and previous is not None and copy:
+                    previous["files"].append(dict(was, saved=str(copy)))
+                if exists and dest.suffix.lower() in CONFIG_EXT and current != entry["sha"] \
+                        and (not was or current != was["sha"]):
+                    kept.append(dest.name)      # user-edited settings always win
+                else:
+                    if exists and not was:      # replacing a file that isn't ours
+                        entry["original"] = str(copy)
+                    copy_into(src, dest)
+                record["files"].append(entry)
+            for key, f in old_files.items():    # files the new version dropped
+                path = Path(f["path"])
+                if key in new_paths or not path.is_file():
+                    continue
+                if path.suffix.lower() in CONFIG_EXT and sha_file(path) != f["sha"]:
+                    continue
+                previous["files"].append(dict(f, saved=str(save_copy(path))))
+                if f.get("loose"):
+                    record["files"].append(f)
+                    continue
+                self._remove_file(f)
+            stale = mod["previous"]
+            mod.update(installed=record, previous=previous, skip=None, enabled=True, fetched=None)
+            self.save()
+        except BaseException as e:
+            for path, copy in reversed(undo):
+                try:
+                    if copy:
+                        copy_into(copy, path)
+                    else:
+                        path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if isinstance(e, PermissionError):
+                raise AppError("Windows blocked a file change. Close the game and try again.\n"
+                               "Nothing was changed.") from None
+            if isinstance(e, OSError):
+                raise AppError(f"Install failed and was undone: {e}") from None
+            raise
+        self._prune(repo, mod, stale)
+        msg = f"{repo} {record['label']} installed ({len(record['files'])} file{'s' * (len(record['files']) != 1)})."
+        if kept:
+            msg += " Kept your settings in " + ", ".join(kept[:4]) + "."
+        return msg
+
+    def _prune(self, repo, mod, stale):
+        """Delete backups nothing refers to any more."""
+        used = {Path(x).parent for part in (mod["installed"], mod["previous"]) if part
+                for f in part["files"] for x in (f.get("saved"), f.get("original")) if x}
+        for d in self.dir_for(repo).glob("backup-*"):
+            if d not in used:
+                shutil.rmtree(d, ignore_errors=True)
+
+    def _remove_file(self, f):
+        path = Path(f["path"])
+        if f.get("original") and Path(f["original"]).is_file():
+            copy_into(f["original"], path)
+            return
+        path.unlink(missing_ok=True)
+        try:
+            stop = {norm(p) for p in folders(self.settings).values()}
+            parent = path.parent
+            while norm(parent) not in stop and parent.name.lower() not in KNOWN_DIRS and not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
+        except (OSError, AppError):
+            pass
+
+    def rollback(self, repo):
+        with self.lock:
+            mod = self.mods[repo]
+            prev, cur = mod["previous"], mod["installed"]
+            if not prev or not cur:
+                raise AppError("There's no earlier version saved for this mod.")
+            if not mod["enabled"]:
+                raise AppError("Enable this mod before rolling back.")
+            keep = {norm(f["path"]) for f in prev["files"]}
+            try:
+                current = {norm(f["path"]): f for f in cur["files"]}
+                for f in prev["files"]:
+                    now = current.get(norm(f["path"]))
+                    if not (now and self._edited(now)):
+                        copy_into(f["saved"], f["path"])
+                for f in cur["files"]:
+                    path = Path(f["path"])
+                    if norm(path) not in keep and path.is_file() and not self._edited(f):
+                        self._remove_file(f)
+            except OSError as e:
+                raise AppError(f"Couldn't finish rolling back. Close the game and try again.\n{e}") from None
+            mod.update(installed=dict(prev, files=[{k: v for k, v in f.items() if k != "saved"}
+                                                   for f in prev["files"]]),
+                       previous=None, skip=cur["id"])
+            self.save()
+            self._prune(repo, mod, None)
+            return f"{repo} is back on {prev['label']}. {cur['label']} will be skipped."
+
+    @staticmethod
+    def _edited(f):
+        path = Path(f["path"])
+        return path.suffix.lower() in CONFIG_EXT and path.is_file() and sha_file(path) != f["sha"]
+
+    def set_enabled(self, repo, on):
+        """Disabling adds .disabled to the end of the mod's file names."""
+        with self.lock:
+            mod = self.mods[repo]
+            inst = mod["installed"]
+            files = [f for f in inst["files"] if switchable(f)] if inst else []
+            if not files:
+                raise AppError("Only mods whose files this app tracks can be disabled. "
+                               "If you installed it yourself, press Find installed mods first.")
+            if mod["enabled"] == on:
+                return "Nothing to change."
+            pairs = []
+            for f in files:
+                src, dest = (off(f["path"]), Path(f["path"])) if on else (Path(f["path"]), off(f["path"]))
+                if on and (other := self.owner_of(dest, but=repo)):
+                    raise AppError(f"{dest.name} is now used by {other}.")
+                if src.is_file():
+                    if dest.exists() and not (on and f.get("original")):
+                        raise AppError(f"{dest.name} already exists. Move or delete it, then try again.")
+                    pairs.append((src, dest))
+            done = []
+            try:
+                for src, dest in pairs:
+                    os.replace(src, dest)
+                    done.append((src, dest))
+                for f in files if not on else []:
+                    if f.get("original"):
+                        copy_into(f["original"], f["path"])
+            except OSError:
+                for src, dest in reversed(done):
+                    try:
+                        os.replace(dest, src)
+                    except OSError:
+                        pass
+                raise AppError("Couldn't rename the mod's files. Close the game and try again.") from None
+            mod["enabled"] = on
+            self.save()
+            return f"{repo} {'enabled' if on else 'disabled'}."
+
+    def uninstall(self, repo, forget=False):
+        with self.lock:
+            mod = self.mods[repo]
+            left = []
+            if mod["installed"]:
+                try:
+                    for f in mod["installed"]["files"]:
+                        if not mod["enabled"] and switchable(f):
+                            off(f["path"]).unlink(missing_ok=True)
+                        elif self._edited(f):
+                            left.append(Path(f["path"]).name)
+                        else:
+                            self._remove_file(f)
+                except OSError as e:
+                    raise AppError(f"Couldn't remove a file. Close the game and try again.\n{e}") from None
+                mod.update(installed=None, previous=None, enabled=True, skip=None, fetched=None)
+                shutil.rmtree(self.dir_for(repo), ignore_errors=True)
+            if forget:
+                del self.mods[repo]
+            self.save()
+            msg = f"{repo} removed."
+            return msg + (" Left your edited settings: " + ", ".join(left) + "." if left else "")
+
+    # finding mods that were there before this app
+    def find_local(self):
+        """Mod files in the game's folders that this app isn't managing yet."""
+        where = folders(self.settings)
+        game = where["game"]
+        rows, seen = [], set()
+        done = {norm(game)}     # places already searched
+        self.present = set()
+        self.report = {"places": [], "tracked": 0, "disabled": 0}
+
+        def walk(root):
+            """Files under root. Linked folders are followed unless that would repeat something."""
+            top = os.path.realpath(root)
+            been = {top}
+            stack = [str(root)]
+            while stack:
+                here, names, dirs = stack.pop(), [], []
+                try:
+                    with os.scandir(here) as found:
+                        for x in found:
+                            if not x.is_dir():
+                                names.append(x.name)
+                                continue
+                            if x.name.lower() in SKIP_DIRS or (norm(x.path) in done and here != x.path):
+                                continue
+                            info = x.stat(follow_symlinks=False)
+                            if x.is_symlink() or getattr(info, "st_file_attributes", 0) & 0x400:
+                                real = os.path.realpath(x.path)
+                                a, b = norm(real) + os.sep, norm(top) + os.sep
+                                if real in been or a.startswith(b) or b.startswith(a):
+                                    continue
+                                been.add(real)
+                            dirs.append(x.path)
+                except OSError:
+                    continue
+                stack += sorted(dirs, reverse=True)
+                # Disabled files are listed under their normal name.
+                yield from sorted({Path(here) / (n[:-len(OFF)] if n.lower().endswith(OFF) else n)
+                                   for n in names})
+
+        def take(name, files):
+            files = [f for f in files if norm(f) not in seen]
+            seen.update(norm(f) for f in files)
+            free = [f for f in files if not self.owner_of(f)]
+            self.report["tracked"] += len(files) - len(free)
+            if free:
+                rows.append({"name": name, "files": free, "repo": "", "match": None, "options": [],
+                             "folder": self.short(free[0].parent), "note": "Not found on GitHub"})
+            return len(files)
+
+        def gather(root, whole_game=False):
+            count, groups = 0, {}
+            for p in walk(root):
+                ext = p.suffix.lower()
+                self.present.add(p.name.lower())
+                above = [x.lower() for x in p.relative_to(root).parts[:-1]]
+                if ext not in PLUGIN_EXT | SCAN_SCRIPT_EXT | {".dll"} or norm(p) in seen:
+                    continue
+                if "disabled" in above:
+                    self.report["disabled"] += 1
+                    seen.add(norm(p))
+                elif ext in PLUGIN_EXT or (
+                        ext == ".dll" and (not whole_game or p.name.lower() in LOADER_FILES)):
+                    count += take(p.name, [p])
+                elif ext in SCAN_SCRIPT_EXT and ("scripts" in above or not whole_game):
+                    # A script mod is a file, or a folder, directly inside a scripts folder.
+                    i = len(above) - above[::-1].index("scripts") if "scripts" in above else 0
+                    parts = p.relative_to(root).parts
+                    groups.setdefault(parts[:i + 1], []).append(p)
+            for key, files in groups.items():
+                count += take(key[-1], files)
+            return count
+
+        places = [where[x] for x in ("plugins", "scripts", "mods")]
+        places += [b / d for b in (game, game / "bin") for d in sorted(KNOWN_DIRS) if (b / d).is_dir()]
+        places += [Path(x) for x in self.settings.get("extra", [])]
+        bases = [os.environ[b] for b in ("LOCALAPPDATA", "APPDATA") if os.environ.get(b)]
+        if not WINDOWS:
+            bases += [Path.home() / ".local/share", Path.home() / ".config"]
+        for base in bases:
+            for name in APPDATA_NAMES:
+                for sub in ("mods", "plugins", "scripts"):
+                    if (Path(base) / name / sub).is_dir():
+                        places.append(Path(base) / name / sub)
+        for place in places:
+            if norm(place) not in done:
+                done.add(norm(place))
+                self.report["places"].append(
+                    (str(place), gather(place) if place.is_dir() else None))
+        self.report["places"].append((str(game) + " (everything else)", gather(game, True)))
+        for p in {*game.glob("*"), *where["loader"].glob("*")}:
+            # The game ships DLLs with these names too, so only list ones that link to a repo.
+            if p.is_file() and p.suffix.lower() == ".dll" and p.stem.lower() in PROXY_DLLS and self.look(p)["links"]:
+                take(p.name, [p])
+        return rows
+
+    def short(self, path):
+        try:
+            rel = Path(path).relative_to(expand(self.settings["game"]))
+            return "root folder" if str(rel) == "." else str(rel)
+        except ValueError:
+            return str(path)
+
+    def report_text(self):
+        lines = [f"{path}: " + ("folder doesn't exist" if n is None else f"{n} mod file{'s' * (n != 1)}")
+                 for path, n in self.report["places"]]
+        for key, text in (("tracked", "already on your list"), ("disabled", "in a disabled folder")):
+            if self.report[key]:
+                lines.append(f"Not shown: {self.report[key]} {text}")
+        return "\n".join(lines)
+
+    def scan(self, say=lambda text: None):
+        say("Looking through your folders...")
+        self._load_cache()
+        rows = self.find_local()
+        ctx = self._scan_begin()
+        count = [0]
+
+        def step(row, fn):
+            try:
+                fn(row, ctx)
+            except AppError as e:
+                row["note"] = str(e)
+            with ctx["lock"]:
+                count[0] += 1
+                say(f"Identifying mods, {count[0]} of {len(rows)} checked...")
+        try:
+            with ThreadPoolExecutor(SCAN_WORKERS) as pool:
+                list(pool.map(lambda r: step(r, self._scan_row), rows))
+                # Searching GitHub is the slow part, so only names that are still unknown get searched.
+                claimed = {norm(f["path"]) for r in rows if r["match"] for f in r["match"]["files"]}
+                left = [r for r in rows if r.get("search") and not all(norm(f) in claimed for f in r["files"])]
+                count[0] = len(rows) - len(left)
+                list(pool.map(lambda r: step(r, self._search_row), left))
+            for row in rows:
+                self._settle(row, ctx)
+        finally:
+            shutil.rmtree(ctx["dir"], ignore_errors=True)
+            self._save_cache()
+        # When some of a mod's files give its version, the rest just belong to it.
+        dated = {r["repo"].lower() for r in rows if r["match"] and r["match"]["rel"]}
+        for r in rows:
+            if r["match"] and not r["match"]["rel"] and r["repo"].lower() in dated:
+                r.update(part=r["repo"], note=f"Part of {r['repo']}", match=None, repo="")
+        claimed = {norm(f["path"]): r["repo"] for r in rows if r["match"] for f in r["match"]["files"]}
+        for r in rows:
+            owner = {claimed.get(norm(f)) for f in r["files"]}
+            if not r["match"] and len(owner) == 1 and None not in owner:
+                r["part"] = owner.pop()
+                r["note"] = f"Part of {r['part']}"
+        self.group_rows(rows)
+        return rows
+
+    def _scan_row(self, row, ctx):
+        """Try everything that needs no search: loader names, your list, and links in the files."""
+        stem = row_stem(row)
+        if loaders := loader_repos(row["name"], self.present):
+            self._scan_loader(row, loaders, ctx)
+            return
+        links = []
+        for f in row["files"][:20]:
+            for x in [actual(f), *(f.with_suffix(e) for e in CONFIG_EXT)]:
+                if x.is_file():
+                    links += [k for k in self.look(x)["links"] if k not in links]
+        listed = [r for r in self.mods if similar(r.split("/")[1], stem)]
+        near = [k for k in links if similar(k.split("/")[1], stem)]
+        row["options"] = list(dict.fromkeys(listed + near + links))[:4]
+        # One clear link inside the file is good evidence even without a version match.
+        row["sure"] = (near or (links if len(links) == 1 else []))[:1]
+        if not self._try(row, row["options"], ctx):
+            row["search"] = squash(stem) not in GENERIC_NAMES and stem.lower() not in PROXY_DLLS
+
+    def _search_row(self, row, ctx):
+        name = row_stem(row)
+        key, now = name.lower(), time.time()
+        old = self.cache["search"].get(key)
+        if not old or now - old[0] > (7 if old[1] else 1) * 86400:
+            self._wait_turn(ctx)
+            old = self.cache["search"][key] = [now, search_repos(name)]
+        more = [r for r in old[1] if r not in row["options"]]
+        row["options"] = row["options"] + more
+        self._try(row, more, ctx)
+
+    @staticmethod
+    def _wait_turn(ctx):
+        """GitHub allows 10 searches a minute without a token and 30 with one."""
+        limit = 28 if github_token() else 9
+        while True:
+            with ctx["lock"]:
+                now = time.time()
+                turns = SEARCH_TIMES[:] = [t for t in SEARCH_TIMES if now - t < 61]
+                if len(turns) < limit:
+                    SEARCH_TIMES.append(now)
+                    return
+                wait = 61 - (now - turns[0])
+            time.sleep(max(wait, 0.1))
+
+    def _settle(self, row, ctx):
+        sure = row.get("sure")
+        if row["match"] or row.get("part"):
+            return
+        if sure and ctx["checked"].get(sure[0]):
+            self._assign(row, sure[0], ctx["checked"][sure[0]], None)
+        elif row["options"] and row["note"] == "Not found on GitHub":
+            row["note"] = "Possible match, pick it below"
+
+    # what earlier scans learned, so the next one is quick
+    def _load_cache(self):
+        try:
+            saved = json.loads((self.data / "scan-cache.json").read_text("utf-8"))
+            self.cache = {k: dict(saved[k]) for k in ("files", "zips", "search")}
+        except (OSError, ValueError, KeyError, TypeError):
+            self.cache = {"files": {}, "zips": {}, "search": {}}
+
+    def _save_cache(self):
+        """Keep only recent entries. Losing this file is harmless."""
+        try:
+            out = {k: dict(list(v.items())[-n:]) for (k, v), n in zip(self.cache.items(), (5000, 400, 1000))}
+            tmp = self.data / "scan-cache.tmp"
+            tmp.write_text(json.dumps(out), "utf-8")
+            os.replace(tmp, self.data / "scan-cache.json")
+        except (OSError, RuntimeError):
+            pass
+
+    def look(self, path):
+        """Size, checksums and GitHub links of a local file. Unchanged files are read only once."""
+        path = Path(path)
+        st, key = path.stat(), norm(path)
+        old = self.cache["files"].get(key)
+        if old and old["stamp"] == [st.st_size, st.st_mtime_ns]:
+            return old
+        if st.st_size <= 200 * 1024 ** 2:
+            data = path.read_bytes()
+            crc, sha, links = zlib.crc32(data), hashlib.sha256(data).hexdigest(), links_in(data)
+        else:
+            crc, sha, links = 0, sha_file(path), []
+            with open(path, "rb") as f:
+                while chunk := f.read(1 << 20):
+                    crc = zlib.crc32(chunk, crc)
+        out = {"stamp": [st.st_size, st.st_mtime_ns], "id": [st.st_size, crc], "sha": sha, "links": links}
+        self.cache["files"].pop(key, None)
+        self.cache["files"][key] = out
+        return out
+
+    @staticmethod
+    def group_rows(rows):
+        """Give rows that look like one mod the same "group" number."""
+        groups = {}     # number: [repo or None, shortest name]
+        by_repo = {}
+        for row in rows:
+            repo = (row["repo"] or row.get("part") or "").lower()
+            if repo:
+                n = by_repo.setdefault(repo, len(by_repo))
+                old = groups.get(n)
+                groups[n] = [repo, min(old[1], row_stem(row), key=len) if old else row_stem(row)]
+                row["group"] = n
+        for row in sorted((r for r in rows if not (r["repo"] or r.get("part"))),
+                          key=lambda r: len(row_stem(r))):
+            stem = row_stem(row)
+            near = [n for n, (repo, name) in groups.items()
+                    if same_mod_name(name, stem) or (repo and same_mod_name(repo.split("/")[1], stem))]
+            if len(near) == 1:      # two candidates would be a coin toss, so leave it alone
+                row["group"] = near[0]
+                if groups[near[0]][0]:
+                    row["note"] = "Grouped by similar name"
+            else:
+                row["group"] = len(groups)
+                groups[row["group"]] = [None, stem]
+
+    @staticmethod
+    def group_summary(group):
+        """(repo, result text) for a whole group, going by its oldest identified file."""
+        known = [r for r in group if r["match"]]
+        if not known:
+            notes = [r["note"] for r in group if r["note"] != "Not found on GitHub"]
+            return "", notes[0] if notes else group[0]["note"]
+        row = min(known, key=lambda r: r["match"]["rel"]["date"] if r["match"]["rel"] else "")
+        return row["repo"], row["note"]
+
+    def _scan_loader(self, row, repos, ctx):
+        """VISE and ViceHook files are recognised by name, so only the version is in question."""
+        row["options"] = repos
+        try:
+            if self._try(row, repos, ctx):
+                return
+        except AppError as e:
+            row.update(part=repos[0], note=f"Part of {repos[0]}, but: {e}")
+            return
+        if info := ctx["checked"].get(repos[0]):
+            self._assign(row, repos[0], info, None)
+        else:
+            row.update(part=repos[0], note=f"Part of {repos[0]}, but its page isn't available")
+
+    def identify(self, rows, text):
+        """Check one row, or a group of rows, against a repo the user typed."""
+        rows = rows if isinstance(rows, list) else [rows]
+        repo = parse_repo(text)
+        self._load_cache()
+        ctx = self._scan_begin()
+        try:
+            hits = [self._try(row, [repo], ctx, strict=True) for row in rows]
+            for row, hit in zip(rows, hits):
+                if any(hits) and not hit:
+                    row.update(repo="", match=None, note="Grouped by similar name")
+                elif not hit:
+                    self._assign(row, repo, ctx["checked"][repo], None)
+        finally:
+            shutil.rmtree(ctx["dir"], ignore_errors=True)
+            self._save_cache()
+
+    def _scan_begin(self):
+        return {"dir": Path(tempfile.mkdtemp(prefix="work-", dir=self.data)), "checked": {},
+                "bytes": 0, "lock": threading.Lock(), "once": {}}
+
+    @staticmethod
+    def _once(ctx, key, fn):
+        """Run fn once per scan even when several mods need the same answer."""
+        with ctx["lock"]:
+            slot = ctx["once"].setdefault(key, {"lock": threading.Lock()})
+        with slot["lock"]:
+            if "value" not in slot:
+                try:
+                    slot["value"] = fn(), None
+                except AppError as e:
+                    slot["value"] = None, str(e)
+        value, problem = slot["value"]
+        if problem:
+            raise AppError(problem)
+        return value
+
+    def _repo_info(self, repo):
+        releases = fetch_releases(repo)
+        latest = fetch_latest(repo, releases=releases)
+        return {"latest": latest, "releases": releases or [latest]}
+
+    def _try(self, row, repos, ctx, strict=False):
+        """Assign the row to the first repo with a release containing exactly this file."""
+        for repo in repos:
+            try:
+                info = self._once(ctx, ("repo", repo.lower()), lambda: self._repo_info(repo))
+            except AppError as e:
+                if strict or "limit" in str(e) or "reach" in str(e):
+                    raise
+                info = None
+            ctx["checked"][repo] = info
+            hit = info and self._match(row["files"], info["releases"], ctx)
+            if hit:
+                self._assign(row, repo, info, hit)
+                return True
+        return False
+
+    def _match(self, mains, releases, ctx):
+        seen = {f: self.look(actual(f)) for f in mains}
+        for rel in releases:                # cheap: GitHub's own fingerprints
+            for a in rel["assets"]:
+                if len(mains) == 1 and a["digest"] == "sha256:" + seen[mains[0]]["sha"]:
+                    return {"rel": rel, "asset": a, "files": []}
+        ids = {f: x["id"] for f, x in seen.items()}
+        names = {f.name.lower() for f in mains}
+        best, useful, misses = None, set(), 0
+        for rel in releases[:SCAN_RELEASES]:
+            assets = sorted((a for a in rel["assets"] if score_asset(a["name"]) > 0),
+                            key=lambda a: -score_asset(a["name"]))[:3]
+            if not rel["assets"]:
+                assets = [choose_asset(rel)]
+            # Once we know which download holds this mod, only look at that one in older versions.
+            assets = [a for a in assets if asset_pattern(a["name"]) in useful] or assets
+            named = False
+            for a in assets:
+                stage = self._listing(a, ids.values(), ctx)
+                if not stage:
+                    continue
+                if any(p.rsplit("/", 1)[-1].lower() in names for p in stage):
+                    useful.add(asset_pattern(a["name"]))
+                    named = True
+                hit = self._compare(mains, ids, stage)
+                if hit and (best is None or hit[0] < best[0]):
+                    best = (hit[0], {"rel": rel, "asset": a, "files": hit[1]})
+                    if not hit[0]:
+                        return best[1]
+            misses = 0 if named or best else misses + 1
+            if misses == 3:     # three versions without a file of this name: wrong repo
+                break
+        return best and best[1]
+
+    def _listing(self, asset, wanted, ctx):
+        """{path: [size, checksum]} of a release download, or None if it can't be read."""
+        key = str(asset["id"])
+        if key in self.cache["zips"]:
+            return self.cache["zips"][key]
+        name = asset["name"].lower()
+        archive = name.endswith((".zip", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar"))
+        if not archive and asset["size"] and asset["size"] not in [size for size, _ in wanted]:
+            return None         # a single file of another size can't be the same file
+
+        def read():
+            if name.endswith(".zip"):
+                try:
+                    return zip_listing(RemoteFile(asset["url"]))
+                except (OSError, ValueError, KeyError, zipfile.BadZipFile, AppError):
+                    pass        # fall back to downloading it
+            return self._download_listing(asset, ctx)
+        found = self._once(ctx, ("asset", key), read)
+        if found and asset["size"]:
+            self.cache["zips"][key] = found
+        return found
+
+    def _download_listing(self, asset, ctx):
+        with ctx["lock"]:
+            if asset["size"] > SCAN_FILE_LIMIT or ctx["bytes"] + asset["size"] > SCAN_TOTAL_LIMIT:
+                return None
+            ctx["bytes"] += asset["size"]
+
+        def watch(done, total):
+            if done > SCAN_FILE_LIMIT:
+                raise AppError("Too big to compare")
+        box = Path(tempfile.mkdtemp(dir=ctx["dir"]))
+        try:
+            got = download(asset, box, watch)
+            if got.name.lower().endswith(".zip"):
+                return zip_listing(got)
+            out = box / "files"
+            out.mkdir()
+            if not unpack(got, out):
+                shutil.copy(got, out / got.name)
+            return {p.relative_to(out).as_posix(): [p.stat().st_size, zlib.crc32(p.read_bytes())]
+                    for p in out.rglob("*") if p.is_file()}
+        except (AppError, OSError, zipfile.BadZipFile):
+            return None
+        finally:
+            shutil.rmtree(box, ignore_errors=True)
+
+    def _compare(self, mains, ids, stage):
+        """(number of differing files, file entries) if this release holds a main file."""
+        by_id = {tuple(v): PurePosixPath(p) for p, v in stage.items()}
+        if not any(tuple(v) in by_id for v in ids.values()):
+            return None
+        entries, wrong = {}, sum(tuple(v) not in by_id for v in ids.values())
+        for main, code in ids.items():
+            if tuple(code) not in by_id:
+                continue
+            origin = by_id[tuple(code)].parent
+            for p, shipped in stage.items():
+                p = PurePosixPath(p)
+                try:
+                    here = main.parent / p.relative_to(origin)
+                except ValueError:
+                    continue
+                now = actual(here)
+                if DOC_RE.match(p.name) or not now.is_file() or self.owner_of(here):
+                    continue
+                mine = self.look(now)
+                same = mine["id"] == list(shipped)
+                if same or here.suffix.lower() in CONFIG_EXT:
+                    # A blank fingerprint marks settings the user has changed.
+                    entries[norm(here)] = {"path": str(here), "sha": mine["sha"] if same else "",
+                                           "original": None}
+                elif here.suffix.lower() in PLUGIN_EXT | SCRIPT_EXT | {".dll"} and here not in ids:
+                    wrong += 1
+        return wrong, list(entries.values())
+
+    def _assign(self, row, repo, info, hit):
+        files = {norm(f["path"]): f for f in (hit["files"] if hit else [])}
+        for f in row["files"]:
+            files.setdefault(norm(f), {"path": str(f), "sha": self.look(actual(f))["sha"], "original": None})
+            for ext in CONFIG_EXT:
+                c = f.with_suffix(ext)
+                if c.is_file() and not self.owner_of(c):
+                    # No known original, so treat it as edited: never overwritten or deleted.
+                    files.setdefault(norm(c), {"path": str(c), "sha": "", "original": None})
+        latest = info["latest"]
+        row.update(repo=repo, match={"latest": latest, "rel": hit and hit["rel"],
+                                     "asset": hit and hit["asset"], "files": list(files.values())})
+        if not hit:
+            row["note"] = f"Version unknown, latest is {latest['label']}"
+        elif hit["rel"]["id"] == latest["id"] or hit["rel"]["date"] > latest["date"]:
+            row["note"] = f"Up to date ({hit['rel']['label']})"
+        else:
+            row["note"] = f"Update available ({hit['rel']['label']} to {latest['label']})"
+        if all(actual(f) != f for f in row["files"]):
+            row["note"] += ", disabled"
+
+    def adopt(self, rows):
+        """Start managing scanned mods. Changes no game files."""
+        groups, skipped, extras, home = {}, [], {}, {}
+        repos = {r["group"]: r["repo"].lower() for r in rows if r["match"]}
+        for row in rows:
+            low = repos.get(row["group"], "")
+            for f in row["files"]:
+                home[norm(f)] = low
+            if row["match"]:
+                groups.setdefault(row["repo"].lower(), []).append(row)
+            elif low:
+                extras.setdefault(low, []).extend(row["files"])
+        with self.lock:
+            for low, group in groups.items():
+                repo = next((r for r in self.mods if r.lower() == low), None)
+                if repo and self.mods[repo]["installed"] and self.mods[repo]["installed"]["files"]:
+                    skipped.append(repo)
+                    continue
+                repo = repo or self.add(group[0]["repo"])
+                known = [g["match"] for g in group if g["match"]["rel"]]
+                # If files disagree, assume the older version so an update is offered.
+                pick = min(known, key=lambda m: m["rel"]["date"]) if len(known) == len(group) else None
+                files = {norm(f["path"]): f for g in group for f in g["match"]["files"]
+                         if home.get(norm(f["path"]), low) == low}      # not ones the user separated
+                for f in extras.get(low, []):
+                    # Only the name suggests these belong, so updates never delete them.
+                    files.setdefault(norm(f), {"path": str(f), "sha": sha_file(actual(f)),
+                                               "original": None, "loose": True})
+                on = [f for f in files.values() if switchable(f) and Path(f["path"]).is_file()]
+                if on:      # partly switched off: manage only what's active
+                    files = {k: f for k, f in files.items() if Path(f["path"]).is_file()}
+                rel = pick and pick["rel"]
+                mod = self.mods[repo]
+                mod.update(latest=group[0]["match"]["latest"], error=None, skip=None, previous=None,
+                           enabled=bool(on), installed={
+                               "id": rel["id"] if rel else "?", "label": rel["label"] if rel else "unknown",
+                               "date": rel["date"] if rel else "", "adopted": True,
+                               "asset_id": pick["asset"]["id"] if rel and rel["assets"] else None,
+                               "files": list(files.values())})
+                if rel and rel["assets"] and not mod["pattern"]:
+                    try:
+                        choose_asset(rel)
+                    except NeedsAssetChoice:
+                        mod["pattern"] = asset_pattern(pick["asset"]["name"])
+            self.save()
+        done = len(groups) - len(skipped)
+        return f"Now tracking {done} existing mod{'s' * (done != 1)}." + (
+            " Already managed: " + ", ".join(skipped) + "." if skipped else "")
+
+    def mark_installed(self, repo):
+        with self.lock:
+            mod = self.mods[repo]
+            latest = mod["latest"]
+            if not latest:
+                raise AppError("Check for updates first.")
+            files = []
+            for f in mod["installed"]["files"] if mod["installed"] else []:
+                if actual(f["path"]).is_file():     # the user replaced these, so note them afresh
+                    files.append(dict(f, sha=sha_file(actual(f["path"]))) if switchable(f) else f)
+            mod.update(previous=None, skip=None, fetched=None, installed={
+                "id": latest["id"], "label": latest["label"], "date": latest["date"],
+                "asset_id": None, "adopted": True, "files": files})
+            self.save()
+            return f"{repo} marked as installed at {latest['label']}. You'll be told about newer versions."
+
+
+# -------------------------------------------------------- release notes ----
+
+INLINE_RE = re.compile(r"""
+    (?P<esc>\\[\\`*_{}\[\]()\#+\-.!|<>~])
+  | (?P<tick>`+)(?P<code>.+?)(?P=tick)(?!`)
+  | \[(?P<text>(?:[^\[\]]|\[[^\[\]]*\])*)\]\((?P<href>[^\s)]*(?:\([^\s)]*\)[^\s)]*)?)(?:\s+["'][^"']*["'])?\)
+  | <?(?P<url>https?://[^\s<>]*[^\s<>.,;:!?'")\]*_])>?
+  | \*\*(?P<b1>\S(?:.*?\S)?)\*\* | (?<!\w)__(?P<b2>\S(?:.*?\S)?)__(?!\w)
+  | ~~(?P<strike>\S.*?)~~
+  | (?<![\w*])\*(?P<i1>[^\s*](?:[^*]*[^\s*])?)\*(?![\w*]) | (?<!\w)_(?P<i2>[^\s_](?:[^_]*[^\s_])?)_(?!\w)
+  | (?<![\w/@.])@(?P<user>[A-Za-z0-9][A-Za-z0-9-]*)
+  | (?<![\w&/])\#(?P<issue>\d+)\b
+""", re.X)
+EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\U000E0000-\U000E007F\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D\u20E3]+ ?")
+
+
+def short_url(url):
+    """github.com/a/b/pull/12 reads better as #12."""
+    m = re.match(r"https?://github\.com/([^/]+/[^/]+)/(pull|issues|commit|compare|releases/tag)/([^/?#]+)", url)
+    if m:
+        kind, last = m[2], urllib.parse.unquote(m[3])
+        return "#" + last if kind in ("pull", "issues") else last[:7] if kind == "commit" \
+            else last.replace("...", " to ")
+    text = re.sub(r"^https?://(www\.)?", "", url).rstrip("/")
+    return text if len(text) <= 60 else text[:57] + "..."
+
+
+def inline(text, repo="", tags=()):
+    """Split one line of Markdown into (text, tags, link) pieces."""
+    out, at = [], 0
+
+    def plain(t):
+        if t:
+            out.append((t, tags, None))
+    for m in INLINE_RE.finditer(text):
+        plain(text[at:m.start()])
+        at = m.end()
+        if m["esc"]:
+            plain(m["esc"][1])
+        elif m["code"]:
+            out.append((m["code"].strip() or m["code"], tags + ("mono",), None))
+        elif m["href"] is not None:
+            link = m["href"] if re.match(r"https?://", m["href"], re.I) else None
+            for t, more, _ in inline(m["text"], "", tags):
+                out.append((short_url(t) if t.startswith("http") else t, more, link))
+        elif m["url"]:
+            out.append((short_url(m["url"]), tags, m["url"]))
+        elif m["user"]:
+            out.append(("@" + m["user"], tags, "https://github.com/" + m["user"]))
+        elif m["issue"]:
+            out.append(("#" + m["issue"], tags, f"https://github.com/{repo}/issues/{m['issue']}" if repo else None))
+        else:
+            for key, tag in (("b1", "bold"), ("b2", "bold"), ("i1", "italic"), ("i2", "italic"), ("strike", "strike")):
+                if m[key]:
+                    out += inline(m[key], repo, tags + (tag,))
+    plain(text[at:])
+    return out
+
+
+def render_notes(text, repo=""):
+    """Turn GitHub release notes into [(text, tags, link)] ready for the window."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    text = re.sub(r"</summary>", "</summary>\n", text, flags=re.I)
+    out, fence, table, lines = [], None, [], []
+
+    def add(pieces, block):
+        pieces = [(t, (block,) + tags, link) for t, tags, link in pieces if t]
+        if any(t.strip() for t, _, _ in pieces):
+            out.extend(pieces + [("\n", (block,), None)])
+
+    def gap():
+        if out and out[-1][1] != ("gap",):
+            out.append(("\n", ("gap",), None))
+
+    def flush_table():
+        rows = [[c.strip() for c in re.split(r"(?<!\\)\|", x.strip().strip("|"))] for x in table]
+        table.clear()
+        rows = [x for x in rows if not all(re.fullmatch(r":?-+:?", c or "-") for c in x)]
+        if not rows:
+            return
+        head, body = rows[0], rows[1:]
+        if not body:
+            add(inline("   ".join(head), repo), "p")
+        for row in body:    # columns don't fit a narrow pane, so each row becomes a bullet
+            pieces = [("\u2022  ", ("sign",), None)] + inline(row[0], repo, ("bold",))
+            for name, cell in list(zip(head[1:], row[1:])):
+                if cell:
+                    pieces += [("   " + name + ": " if name else "   ", ("dim",), None)] + inline(cell, repo)
+            add(pieces, "li0")
+        gap()
+
+    for raw in text.split("\n"):
+        mark = re.match(r"\s*(`{3,}|~{3,})", raw)
+        if fence:
+            if mark and mark[1].startswith(fence):
+                fence = None
+                gap()
+            else:
+                out.append((raw + "\n", ("pre",), None))
+            continue
+        if mark:
+            flush_table() if table else None
+            fence = mark[1]
+            gap()
+            continue
+        line = re.sub(r"!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>", "", raw)            # pictures and badges
+        line = re.sub(r"\[\s*\]\([^)]*\)", "", line)                          # links that only held a picture
+        line = re.sub(r"<summary>(.*?)</summary>", r"**\1**", line, flags=re.I)
+        line = re.sub(r"</?(b|strong)>", "**", line, flags=re.I)
+        line = re.sub(r"</?(code|kbd)>", "`", line, flags=re.I)
+        line = re.sub(r"<h[1-6][^>]*>(.*?)</h[1-6]>", r"## \1", line, flags=re.I)
+        line = re.sub(r"<li[^>]*>", "- ", line, flags=re.I)
+        line = re.sub(r"<a\b[^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", r"[\2](\1)", line, flags=re.I)
+        line = re.sub(r"</?[a-z][a-z0-9]*(\s[^<>]*)?/?>", "", line, flags=re.I)
+        line = EMOJI_RE.sub("", html.unescape(line)).replace("\u00a0", " ").rstrip()
+        bare = line.strip()
+        if bare.startswith("|") and bare.count("|") > 1:
+            table.append(bare)
+            continue
+        if table:
+            flush_table()
+        if not bare or bare == "**" * (len(bare) // 2):
+            gap()
+        elif m := re.match(r"(#{1,6})\s+(.*?)\s*#*$", bare):
+            gap()
+            add(inline(m[2], repo), "h1" if len(m[1]) == 1 else "h2" if len(m[1]) == 2 else "h3")
+        elif re.fullmatch(r"=+|(\*\s*){3,}|(-\s*){3,}|(_\s*){3,}", bare):
+            # Under a line of text this marks a heading, otherwise it's a divider.
+            start = len(out) - 1
+            while start > 0 and out[start - 1][0] != "\n":
+                start -= 1
+            if out and set(bare) <= {"=", "-"} and " " not in bare and out[-1] == ("\n", ("p",), None):
+                out[start:] = [(t, ("h1" if bare[0] == "=" else "h2",) + tags[1:], u) for t, tags, u in out[start:]]
+            else:
+                gap()
+        elif m := re.match(r"(\s*)([-*+]|\d+[.)])\s+(.*)", line):
+            level = min(len(m[1]) // 2, 3)
+            body, sign = m[3], "\u2022" if len(m[2]) == 1 else m[2]
+            if box := re.match(r"\[([ xX])\]\s+", body):
+                body, sign = body[box.end():], "\u2013" if box[1] == " " else "\u2713"
+            add([(sign + "  ", ("sign",), None)] + inline(body, repo) if body else [], f"li{level}")
+        elif bare.startswith(">"):
+            body = bare.lstrip("> ")
+            if m := re.fullmatch(r"\[!(\w+)\]", body):
+                add([(m[1].capitalize(), ("bold",), None)], "quote")
+            else:
+                add(inline(body, repo), "quote")
+        elif line.startswith("  ") and out and out[-1][1] and out[-1][1][0].startswith("li"):
+            add(inline(bare, repo), "more" + out[-1][1][0][2:])      # a bullet's next line
+        else:
+            add(inline(bare, repo), "p")
+    if table:
+        flush_table()
+    while out and out[-1][1] == ("gap",):
+        out.pop()
+    while out and out[0][1] == ("gap",):
+        out.pop(0)
+    return out
+
+
+# ------------------------------------------------------------- drawing ----
+
+def rgb(color):
+    return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def png(w, h, pixel, wide=0, tall=0):
+    """A small PNG from pixel(x, y) -> (r, g, b, a), so no image files or libraries are needed.
+
+    wide and tall repeat the middle column and row, giving a big picture for little work.
+    """
+    lines = [[bytes(pixel(x + .5, y + .5)) for x in range(w)] for y in range(h)]
+    if wide > w:
+        lines = [x[:w // 2] + [x[w // 2]] * (wide - w) + x[w // 2:] for x in lines]
+        w = wide
+    if tall > h:
+        lines = lines[:h // 2] + [lines[h // 2]] * (tall - h) + lines[h // 2:]
+        h = tall
+    rows = b"".join(b"\0" + b"".join(x) for x in lines)
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) \
+        + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def box_edge(x, y, w, h, r):
+    """Distance to the edge of a rounded box. Negative inside."""
+    dx, dy = abs(x - w / 2) - w / 2 + r, abs(y - h / 2) - h / 2 + r
+    return (max(dx, 0) ** 2 + max(dy, 0) ** 2) ** .5 + min(max(dx, dy), 0) - r
+
+
+def stroke(x, y, points):
+    """Distance to a line drawn through the points."""
+    best = 1e9
+    for (ax, ay), (bx, by) in zip(points, points[1:]):
+        dx, dy = bx - ax, by - ay
+        t = max(0, min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)))
+        best = min(best, ((x - ax - t * dx) ** 2 + (y - ay - t * dy) ** 2) ** .5)
+    return best
+
+
+def mix(a, b, t):
+    t = max(0, min(1, t))
+    return tuple(round(p + (q - p) * t) for p, q in zip(a, b))
+
+
+def rounded(w, h, r, fill, line=None, pad=0, mark=None, ink="#ffffff", width=1.0, back=None, wide=0, tall=0):
+    """Rounded box image. pad adds clear space on the right, mark draws a line on top.
+
+    back fills the corners with a solid colour, which draws much faster than see-through ones.
+    """
+    f, e, i = rgb(fill), rgb(line or fill), rgb(ink)
+
+    def pixel(x, y):
+        d = box_edge(x, y, w, h, r)
+        color = mix(f, e, d + 1.5) if line else f
+        if mark:
+            color = mix(color, i, width / 2 + .5 - stroke(x, y, mark))
+        if back:
+            return (*mix(rgb(back), color, .5 - d), 255)
+        return (*color, round(255 * max(0, min(1, .5 - d))))
+    return png(w + pad, h, pixel, wide, tall)
+
+
+def icon_png(n):
+    """The app's icon: an arrow dropping into a tray."""
+    u, top, low, white = n / 64, rgb("#ff6aa6"), rgb("#7a5cff"), (255, 255, 255)
+    lines = ([(32, 14), (32, 37)], [(22, 28), (32, 38), (42, 28)], [(16, 38), (16, 49), (48, 49), (48, 38)])
+
+    def pixel(x, y):
+        d = box_edge(x, y, n, n, 15 * u)
+        ink = min(stroke(x / u, y / u, p) for p in lines) * u
+        return (*mix(mix(top, low, (x + y) / (2 * n)), white, 2.7 * u + .5 - ink),
+                round(255 * max(0, min(1, .5 - d))))
+    return png(n, n, pixel)
+
+
+# --------------------------------------------------------------- window ----
+
+def nice_date(text):
+    try:
+        then = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    days = (datetime.now(then.tzinfo) - then).days
+    return "today" if days < 1 else "yesterday" if days == 1 else f"{days} days ago" if days < 30 \
+        else then.strftime("%d %b %Y")
+
+
+def run_gui(engine):
+    import tkinter as tk
+    from tkinter import filedialog, font as tkfont, messagebox, ttk
+
+    BG, PANEL, FIELD, LINE, SEL = "#0f1118", "#171a24", "#20242f", "#2d3240", "#272c3b"
+    TEXT, MUTED, DIM, ACCENT = "#e9ebf3", "#949bb0", "#5b6175", "#ff6aa6"
+    COLORS = {"update": "#ffb454", "unsure": "#ffb454", "ok": "#5fd39a", "error": "#ff7676", "new": "#b79cff",
+              "off": DIM, "unknown": DIM, "got": "#6db3ff"}
+
+    if WINDOWS:
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("GTA6ModManager")
+        except (AttributeError, OSError):
+            pass
+
+    root = tk.Tk(className="gta6-mod-manager")
+    root.withdraw()
+    root.title(APP)
+    k = max(1.0, root.winfo_fpixels("1i") / 96)
+    if not WINDOWS:
+        k = min(k, 2.0)
+    root.geometry(f"{min(int(1180 * k), root.winfo_screenwidth())}x"
+                  f"{min(int(740 * k), root.winfo_screenheight() - int(60 * k))}")
+    root.minsize(int(960 * k), int(560 * k))
+    root.configure(bg=BG)
+    have = set(tkfont.families())
+    family = next((x for x in ("Segoe UI", "Inter", "Noto Sans", "Cantarell", "Ubuntu", "DejaVu Sans")
+                   if x in have), "TkDefaultFont")
+    code_family = next((x for x in ("Cascadia Mono", "Consolas", "Noto Sans Mono", "DejaVu Sans Mono")
+                        if x in have), "Courier")
+    font, bold = (family, 10), (family, 10, "bold")
+    pictures = {}       # Tk drops images that nothing holds on to
+
+    def picture(name, data):
+        pictures[name] = tk.PhotoImage(data=data)
+        return pictures[name]
+    icons = [picture(f"icon{n}", icon_png(n)) for n in (64, 32, 16)]
+    root.iconphoto(True, *icons)
+
+    def dark_title(win):
+        """Ask Windows for a dark title bar to match."""
+        if WINDOWS:
+            try:
+                win.update_idletasks()
+                on = ctypes.c_int(1)
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    ctypes.c_void_p(int(win.wm_frame(), 16)), 20, ctypes.byref(on), 4)
+            except (AttributeError, OSError, ValueError):
+                pass
+
+    s = ttk.Style(root)
+    s.theme_use("clam")
+    s.configure(".", background=BG, foreground=TEXT, font=font, bordercolor=LINE, darkcolor=PANEL,
+                lightcolor=PANEL, troughcolor=PANEL, fieldbackground=FIELD, insertcolor=TEXT,
+                selectbackground="#4a3a78", selectforeground=TEXT, focuscolor=BG)
+    rad, size = int(8 * k), int(28 * k)
+
+    def skin(name, normal, edge=None, back=BG, wide=160, tall=0, **states):
+        """A rounded, stretchable widget background with one picture per state.
+
+        Tk fills a widget by repeating the picture's middle, so bigger pictures mean fewer steps.
+        """
+        def shot(*colors):
+            return rounded(size, size, rad, *colors, back=back, wide=int(wide * k), tall=int(tall * k))
+        shots = [(state, picture(f"{name}.{state}", shot(*colors))) for state, colors in states.items()]
+        s.element_create(name, "image", picture(name, shot(normal, edge)), *shots,
+                         border=rad, padding=0, sticky="nsew", width=size, height=size)
+    for prefix, back in (("", BG), ("Card.", PANEL)):
+        skin(prefix + "Soft.bg", FIELD, back=back, disabled=("#171a23",), pressed=(LINE,), active=("#2a2f3d",),
+             focus=(FIELD, "#6b5bb5"))
+        skin(prefix + "Main.bg", ACCENT, back=back, disabled=(FIELD,), pressed=("#e5528e",), active=("#ff85b7",),
+             focus=(ACCENT, "#ffd0e3"))
+    skin("Field.bg", FIELD, LINE, wide=500, focus=(FIELD, "#7a63d8"))
+    skin("Card.bg", PANEL, "#212531", wide=640, tall=640)
+
+    def button_style(name, bg, picture_name, **options):
+        s.layout(name, [(picture_name, {"sticky": "nsew", "children": [
+            ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]})]})])
+        s.configure(name, background=bg, padding=(int(14 * k), int(7 * k)), width=-8, anchor="center", **options)
+        s.map(name, background=[], foreground=[("disabled", DIM)])
+    for prefix, bg in (("", BG), ("Card.", PANEL)):
+        button_style(prefix + "TButton", bg, prefix + "Soft.bg")
+        button_style(prefix + "Main.TButton", bg, prefix + "Main.bg", foreground="#2b0817", font=bold)
+    s.layout("Card.TFrame", [("Card.bg", {"sticky": "nsew"})])
+    s.configure("Card.TFrame", background=BG)
+    s.configure("Inner.TFrame", background=PANEL)
+    s.configure("Muted.TLabel", foreground=MUTED)
+    s.configure("Title.TLabel", font=(family, 14, "bold"))
+    s.configure("Name.TLabel", font=(family, 17, "bold"), background=PANEL)
+    s.configure("Meta.TLabel", foreground=MUTED, background=PANEL)
+    s.configure("State.TLabel", font=bold, background=PANEL)
+
+    s.layout("TEntry", [("Field.bg", {"sticky": "nsew", "children": [
+        ("Entry.padding", {"sticky": "nsew", "children": [("Entry.textarea", {"sticky": "nsew"})]})]})])
+    s.configure("TEntry", padding=(int(10 * k), int(5 * k)))
+    s.layout("TCombobox", [("Field.bg", {"sticky": "nsew", "children": [
+        ("Combobox.downarrow", {"side": "right", "sticky": "ns"}),
+        ("Combobox.padding", {"expand": 1, "sticky": "nsew", "children": [
+            ("Combobox.textarea", {"sticky": "nsew"})]})]})])
+    n = int(28 * k)
+    s.element_create("Combobox.downarrow", "image", picture("down", png(n, int(16 * k), lambda x, y: (
+        *rgb(MUTED), round(255 * max(0, min(1, k - .2 - stroke(x, y, [
+            (n / 2 - 4 * k, 6 * k), (n / 2, 10 * k), (n / 2 + 4 * k, 6 * k)]))))))), sticky="")
+    s.configure("TCombobox", padding=(int(10 * k), int(5 * k)), foreground=TEXT)
+    s.map("TCombobox", fieldbackground=[], foreground=[])
+    for opt, val in (("background", FIELD), ("foreground", TEXT), ("selectBackground", "#4a3a78"),
+                     ("selectForeground", TEXT), ("borderWidth", 0), ("font", "TkDefaultFont")):
+        root.option_add(f"*TCombobox*Listbox.{opt}", val)
+
+    n, gap = int(18 * k), int(8 * k)
+    tick = [(n * .27, n * .52), (n * .44, n * .69), (n * .74, n * .34)]
+    spot = [(n / 2, n / 2), (n / 2 + .01, n / 2)]
+    for kind, r, mark, wide in (("Check", 5 * k, tick, 2 * k), ("Radio", n / 2, spot, n * .42)):
+        s.element_create(kind + ".mark", "image", picture(kind, rounded(n, n, r, FIELD, "#4a5166", gap)),
+                         ("selected", picture(kind + "1", rounded(n, n, r, ACCENT, None, gap, mark, "#2b0817", wide))),
+                         ("active", picture(kind + "2", rounded(n, n, r, FIELD, ACCENT, gap))), sticky="")
+        base = "T" + kind + "button"
+        s.layout(base, [(kind + "button.padding", {"sticky": "nsew", "children": [
+            (kind + ".mark", {"side": "left", "sticky": ""}),
+            (kind + "button.label", {"side": "left", "sticky": "nsew"})]})])
+        s.configure(base, padding=(0, int(3 * k)))
+        s.map(base, background=[("active", BG)], foreground=[("disabled", DIM)])
+
+    s.layout("Treeview", [("Treeview.treearea", {"sticky": "nsew"})])
+    s.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=TEXT,
+                rowheight=int(32 * k), borderwidth=0)
+    s.configure("Mods.Treeview", rowheight=int(42 * k), indent=0)
+    s.layout("Mods.Treeview.Item", [("Treeitem.padding", {"sticky": "nsew", "children": [
+        ("Treeitem.image", {"side": "left", "sticky": ""}), ("Treeitem.text", {"side": "left", "sticky": ""})]})])
+    s.configure("Treeview.Heading", background=PANEL, foreground=MUTED, relief="flat", borderwidth=0,
+                padding=(int(8 * k), int(7 * k)), font=(family, 9))
+    s.map("Treeview.Heading", background=[("active", PANEL)])
+    s.map("Treeview", background=[("selected", SEL)], foreground=[])
+
+    thin = int(10 * k)
+    clear = picture("clear", png(thin, thin, lambda x, y: (0, 0, 0, 0)))
+    s.element_create("Thin.thumb", "image", picture("thumb", rounded(thin, thin * 3, thin / 2, "#3a4052", back=PANEL, tall=int(400 * k))),
+                     ("disabled", clear), ("active", picture("thumb1", rounded(thin, thin * 3, thin / 2, DIM, back=PANEL, tall=int(400 * k)))),
+                     border=(0, thin // 2, 0, thin // 2), padding=0, sticky="nsew",
+                     width=thin, height=thin * 3)
+    s.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+        ("Thin.thumb", {"expand": 1, "sticky": "nsew"})]})])
+    s.configure("Vertical.TScrollbar", troughcolor=PANEL, background=PANEL, bordercolor=PANEL,
+                lightcolor=PANEL, darkcolor=PANEL, borderwidth=0, relief="flat")
+    s.map("Vertical.TScrollbar", background=[], troughcolor=[])
+    s.configure("TProgressbar", background=ACCENT, troughcolor=FIELD, bordercolor=BG, lightcolor=ACCENT,
+                darkcolor=ACCENT, borderwidth=0, thickness=int(6 * k))
+
+    def dot(code):
+        name = "dot-" + code
+        if name not in pictures:
+            c, a, b = rgb(COLORS[code]), int(30 * k), int(20 * k)
+            picture(name, png(a, b, lambda x, y: (*c, round(255 * max(0, min(
+                1, 4.5 * k + .5 - ((x - 14 * k) ** 2 + (y - b / 2) ** 2) ** .5))))))
+        return pictures[name]
+
+    events, pool = queue.Queue(), ThreadPoolExecutor(4)
+    busy = {"n": 0}
+
+    def background(fn, done=None, single=False):
+        """Run fn off the UI thread, then done(result) on it."""
+        busy["n"] += 1
+        refresh_buttons()
+
+        def work():
+            try:
+                result, err = fn(), None
+            except Exception as e:  # shown to the user below
+                result, err = None, e
+            events.put(("done", done, result, err))
+        pool.submit(work)
+
+    def pump():
+        try:
+            while True:
+                ev = events.get_nowait()
+                if ev[0] == "say":
+                    say(ev[1])
+                elif ev[0] == "progress":
+                    show_progress(ev[1] / ev[2] if ev[2] else 0)
+                else:
+                    _, done, result, err = ev
+                    busy["n"] -= 1
+                    show_progress(0)
+                    if err:
+                        say("")
+                        text = str(err) if isinstance(err, AppError) else f"Unexpected problem: {err!r}"
+                        messagebox.showerror(APP, text, parent=root)
+                    elif done:
+                        done(result)
+                    refresh()
+        except queue.Empty:
+            pass
+        root.after(80, pump)
+
+    def say(text):
+        status.set(text)
+
+    # layout
+    side_pad = int(20 * k)
+    top = ttk.Frame(root, padding=(side_pad, int(16 * k), side_pad, int(12 * k)))
+    top.pack(fill="x")
+    ttk.Label(top, image=icons[1]).pack(side="left", padx=(0, int(10 * k)))
+    ttk.Label(top, text=APP, style="Title.TLabel").pack(side="left")
+    ttk.Label(top, text=VERSION, style="Muted.TLabel").pack(side="left", padx=int(10 * k), pady=(int(4 * k), 0))
+    ttk.Button(top, text="Settings", command=lambda: settings_dialog()).pack(side="right")
+    scan_btn = ttk.Button(top, text="Find installed mods", command=lambda: scan())
+    scan_btn.pack(side="right", padx=int(8 * k))
+
+    addbar = ttk.Frame(root, padding=(side_pad, 0, side_pad, int(14 * k)))
+    addbar.pack(fill="x")
+    entry = ttk.Entry(addbar, font=font)
+    entry.pack(side="left", fill="x", expand=True, ipady=int(2 * k))
+    entry.bind("<Return>", lambda e: add_repo())
+    hint = tk.Label(entry, text="Paste a mod's GitHub link or owner/name", bg=FIELD, fg=DIM, font=font, bd=0,
+                    cursor="xterm")
+    hint.bind("<Button-1>", lambda e: entry.focus_set())
+
+    def show_hint(_=None):
+        if entry.get():
+            hint.place_forget()
+        else:
+            hint.place(x=int(11 * k), rely=.5, anchor="w")
+    for event in ("<KeyRelease>", "<FocusIn>", "<FocusOut>", "<<Paste>>"):
+        entry.bind(event, lambda e: root.after(1, show_hint), add="+")
+    show_hint()
+    ttk.Button(addbar, text="Add mod", command=lambda: add_repo()).pack(side="left", padx=(int(8 * k), int(20 * k)))
+    check_btn = ttk.Button(addbar, text="Check for updates", command=lambda: check_all())
+    check_btn.pack(side="left")
+    update_all_btn = ttk.Button(addbar, text="Update all", style="Main.TButton", command=lambda: update_all())
+    update_all_btn.pack(side="left", padx=(int(8 * k), 0))
+
+    foot = ttk.Frame(root, padding=(side_pad, int(8 * k), side_pad, int(12 * k)))
+    foot.pack(side="bottom", fill="x")
+    status = tk.StringVar()
+    bar = ttk.Progressbar(foot, length=int(180 * k))
+    ttk.Label(foot, textvariable=status, style="Muted.TLabel").pack(side="left", fill="x")
+
+    def show_progress(share):
+        """The bar is only on screen while something is downloading."""
+        bar["value"] = 100 * share
+        if share and not bar.winfo_ismapped():
+            bar.pack(side="right")
+        elif not share:
+            bar.pack_forget()
+
+    body = ttk.Frame(root, padding=(side_pad, 0))
+    body.pack(fill="both", expand=True)
+    body.columnconfigure(0, weight=11, uniform="half")
+    body.columnconfigure(1, weight=10, uniform="half")
+    body.rowconfigure(0, weight=1)
+    upper = ttk.Frame(body, style="Card.TFrame", padding=int(8 * k))
+    upper.grid(row=0, column=0, sticky="nsew", padx=(0, int(14 * k)))
+    tree = ttk.Treeview(upper, columns=("version", "state"), show="tree headings", selectmode="browse",
+                        style="Mods.Treeview", height=5)
+    for c, label, width in (("#0", "        Mod", 200), ("version", "Version", 120), ("state", "Status", 180)):
+        tree.heading(c, text=label, anchor="w")
+        tree.column(c, width=int(width * k), minwidth=int(80 * k), anchor="w")
+    tree.tag_configure("off", foreground=MUTED)
+    scroll = ttk.Scrollbar(upper, command=tree.yview)
+    tree.configure(yscrollcommand=scroll.set)
+    scroll.pack(side="right", fill="y")
+    tree.pack(fill="both", expand=True)
+
+    pane = ttk.Frame(body, style="Card.TFrame", padding=(int(20 * k), int(16 * k), int(8 * k), int(12 * k)))
+    pane.grid(row=0, column=1, sticky="nsew")
+    name_text, meta_text, state_text = tk.StringVar(), tk.StringVar(), tk.StringVar()
+    ttk.Label(pane, textvariable=name_text, style="Name.TLabel").pack(anchor="w")
+    ttk.Label(pane, textvariable=meta_text, style="Meta.TLabel").pack(anchor="w", pady=(int(2 * k), 0))
+    state_label = ttk.Label(pane, textvariable=state_text, style="State.TLabel", wraplength=int(440 * k))
+    state_label.pack(anchor="w", pady=(int(8 * k), 0))
+    acts = ttk.Frame(pane, style="Inner.TFrame")
+    acts.pack(fill="x", pady=(int(12 * k), int(14 * k)))
+    rule = tk.Frame(pane, bg=LINE, height=1)
+    rule.pack(fill="x", padx=(0, int(12 * k)))
+    notes_box = ttk.Frame(pane, style="Inner.TFrame")
+    notes_box.pack(fill="both", expand=True, pady=(int(10 * k), 0))
+    notes = tk.Text(notes_box, bg=PANEL, fg="#cfd3e0", font=font, wrap="word", relief="flat", padx=0, pady=0, bd=0,
+                    highlightthickness=0, state="disabled", selectbackground="#4a3a78", cursor="arrow", width=10,
+                    height=5, spacing2=int(3 * k))
+    notes_scroll = ttk.Scrollbar(notes_box, command=notes.yview)
+    notes.configure(yscrollcommand=notes_scroll.set)
+    notes_scroll.pack(side="right", fill="y", padx=(int(6 * k), 0))
+    notes.pack(fill="both", expand=True)
+
+    def px(v):
+        return int(v * k)
+    for tag, options in {
+        "p": dict(spacing3=px(3)), "gap": dict(font=(family, 4)),
+        "h1": dict(font=(family, 14, "bold"), foreground=TEXT, spacing1=px(4), spacing3=px(6)),
+        "h2": dict(font=(family, 12, "bold"), foreground=TEXT, spacing1=px(6), spacing3=px(5)),
+        "h3": dict(font=bold, foreground=TEXT, spacing1=px(4), spacing3=px(4)),
+        "quote": dict(lmargin1=px(14), lmargin2=px(14), foreground=MUTED, spacing3=px(3)),
+        "pre": dict(font=(code_family, 9), background=FIELD, lmargin1=px(10), lmargin2=px(10), rmargin=px(10),
+                    lmargincolor=FIELD, spacing1=px(1), spacing3=px(1)),
+        **{f"li{i}": dict(lmargin1=px(6 + 18 * i), lmargin2=px(20 + 18 * i), spacing3=px(4)) for i in range(4)},
+        **{f"more{i}": dict(lmargin1=px(20 + 18 * i), lmargin2=px(20 + 18 * i), spacing3=px(4)) for i in range(4)},
+        "sign": dict(foreground=ACCENT), "dim": dict(foreground=MUTED), "bold": dict(font=bold, foreground=TEXT),
+        "italic": dict(font=(family, 10, "italic")), "strike": dict(overstrike=True),
+        "mono": dict(font=(code_family, 9), background=FIELD, foreground="#ffc2da"),
+        "link": dict(foreground="#8fb8ff"),
+    }.items():
+        try:
+            notes.tag_configure(tag, **options)
+        except tk.TclError:         # an older Tk without margin colours
+            options.pop("lmargincolor", None)
+            notes.tag_configure(tag, **options)
+    for a, b in (("Enter", "hand2"), ("Leave", "arrow")):
+        notes.tag_bind("link", f"<{a}>", lambda e, b=b: notes.configure(cursor=b))
+    shown = [None]
+
+    def write_notes(pieces):
+        """Show formatted text, unless it's what is already there."""
+        if pieces == shown[0]:
+            return
+        shown[0] = pieces
+        notes.configure(state="normal")
+        notes.delete("1.0", "end")
+        for tag in notes.tag_names():
+            if tag.startswith("go"):
+                notes.tag_delete(tag)
+        for i, (text, tags, link) in enumerate(pieces):
+            if tags and tags[0] in ("h1", "h2", "h3"):
+                tags = tuple(t for t in tags if t != "bold")    # headings are bold already
+            if link:
+                tags += ("link", f"go{i}")
+                notes.tag_bind(f"go{i}", "<Button-1>", lambda e, link=link: open_outside(link))
+            notes.insert("end", text, tags)
+        notes.configure(state="disabled")
+        notes.yview_moveto(0)
+
+    def selected():
+        sel = tree.selection()
+        return sel[0] if sel and sel[0] in engine.mods else None
+
+    def show_notes():
+        repo = selected()
+        m = engine.mods.get(repo) if repo else None
+        if not m:
+            name_text.set("No mods yet")
+            meta_text.set("")
+            state_text.set("")
+            write_notes(render_notes(
+                "Paste a mod's GitHub link at the top and press **Add mod**.\n\nAlready have mods? Press "
+                "**Find installed mods** and they'll be picked up from your launcher's folder."))
+            return
+        latest, inst = m["latest"], m["installed"]
+        code, text = engine.status(repo)
+        owner, name = repo.split("/")
+        name_text.set(name if len(name) < 32 else name[:30] + "...")
+        about = ["by " + owner]
+        if inst:
+            about.append(f"{inst['label']} installed" if inst["label"] != "unknown" else "installed version unknown")
+        if latest and nice_date(latest["date"]):
+            about.append(f"{latest['label']} released {nice_date(latest['date'])}")
+        meta_text.set("   \u00b7   ".join(about))
+        state_text.set(text)
+        state_label.configure(foreground=MUTED if code in ("off", "unknown") else COLORS[code])
+        pieces = []
+        if inst and inst.get("download"):
+            pieces += [(f"Unpacked to {inst['download']}\n", ("p", "dim"), None), ("\n", ("gap",), None)]
+        if latest:
+            body = render_notes(latest["notes"], repo)
+            pieces += body or [("The author didn't write any release notes.", ("p", "dim"), None)]
+        write_notes(pieces)
+
+    def refresh():
+        repo = selected()
+        order = {"update": 0, "unsure": 1, "error": 2, "new": 3}
+        rows = sorted(engine.mods, key=lambda r: (order.get(engine.status(r)[0], 4), r.split("/")[1].lower()))
+        tree.delete(*tree.get_children())
+        for r in rows:
+            m, (code, text) = engine.mods[r], engine.status(r)
+            old = m["installed"]["label"] if m["installed"] else ""
+            new = m["latest"]["label"] if m["latest"] else ""
+            version = f"{old} \u2192 {new}" if old and new and code in ("update", "unsure", "got") else old or new or "-"
+            tree.insert("", "end", iid=r, text=r.split("/")[1], image=dot(code), values=(version, text),
+                        tags=("off",) if not m["enabled"] else ())
+        if rows:
+            tree.selection_set(repo if repo in engine.mods else rows[0])
+        show_notes()
+        refresh_buttons()
+
+    def refresh_buttons():
+        repo, idle = selected(), busy["n"] == 0
+        m = engine.mods.get(repo) if repo else None
+        inst = m and m["installed"]
+        code = engine.status(repo)[0] if m else None
+        on = {
+            "install": m and m["latest"], "toggle": inst and inst["files"],
+            "back": inst and m["previous"], "more": m,
+        }
+        for name, b in buttons.items():
+            b.state(["!disabled" if idle and on[name] else "disabled"])
+        fresh = not m or not inst or code in ("update", "unsure")
+        buttons["install"].configure(style="Card.Main.TButton" if fresh else "Card.TButton")
+        buttons["install"].configure(text="Update" if code in ("update", "unsure") else "Reinstall" if inst else "Install")
+        buttons["toggle"].configure(text="Disable" if not m or m["enabled"] else "Enable")
+        scan_btn.state(["!disabled" if idle else "disabled"])
+        check_btn.state(["!disabled" if idle and engine.mods else "disabled"])
+        waiting = [r for r in engine.mods if engine.status(r)[0] == "update"]
+        update_all_btn.configure(text=f"Update all ({len(waiting)})" if waiting else "Update all")
+        update_all_btn.state(["!disabled" if idle and waiting else "disabled"])
+
+    # actions
+    def add_repo():
+        if busy["n"]:
+            return
+        try:
+            repo = engine.add(entry.get())
+        except AppError as e:
+            messagebox.showerror(APP, str(e), parent=root)
+            return
+        entry.delete(0, "end")
+        show_hint()
+        refresh()
+        tree.selection_set(repo)
+        say(f"Checking {repo}...")
+        background(lambda: engine.check(repo), lambda _: say(f"Added {repo}."))
+
+    def check_all():
+        repos = list(engine.mods)
+        if not repos or busy["n"]:
+            return
+        say(f"Checking {len(repos)} mods...")
+        left = [len(repos)]
+
+        def one(_):
+            left[0] -= 1
+            if not left[0]:
+                n = sum(engine.status(r)[0] == "update" for r in engine.mods)
+                failed = sum(bool(m["error"]) for m in engine.mods.values())
+                say(f"Checked at {datetime.now():%H:%M}. " +
+                    (f"{n} update{'s' * (n != 1)} available. " if n else "No updates. " if failed < len(repos) else "")
+                    + (f"{failed} couldn't be checked. " if failed else "")
+                    + ("Your GitHub token was rejected. Add a new one in Settings." if TOKEN["rejected"] else ""))
+        for r in repos:
+            background(lambda r=r: engine.check(r), one)
+
+    def scan():
+        if not engine.settings["game"]:
+            messagebox.showinfo(APP, "Choose your launcher's folder first.", parent=root)
+            settings_dialog()       # offers to scan once a folder is saved
+            return
+        say("Looking for mods...")
+
+        def done(rows):
+            if not rows:
+                say("No untracked mods found.")
+                if messagebox.askyesno(APP, "No untracked mods were found. Looked in:\n\n" + engine.report_text()
+                                       + "\n\nLook in another folder?", parent=root):
+                    root.after(10, add_place)
+                return
+            count = len({r["group"] for r in rows})
+            say(f"Found {count} mod{'s' * (count != 1)}.")
+            root.after(10, lambda: scan_dialog(rows))   # after(), so results keep arriving
+        background(lambda: engine.scan(lambda t: events.put(("say", t))), done)
+
+    def add_place(parent=None):
+        p = filedialog.askdirectory(parent=parent or root, title="Folder that has your mods in it")
+        if not p:
+            return False
+        p = os.path.normpath(p)
+        if p not in engine.settings["extra"]:
+            engine.settings["extra"].append(p)
+            engine.save()
+        if parent:
+            parent.destroy()
+        root.after(10, scan)
+        return True
+
+    def scan_dialog(rows):
+        d, f = dialog("Mods you already have")
+        ttk.Label(f, text="Mods you already have", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(f, style="Muted.TLabel", text="Files that look like one mod are grouped. Open a group to check it, "
+                                                "and separate any file that doesn't belong.\nTracking changes no "
+                                                "game files. Mods without a repo are left alone.").pack(
+            anchor="w", pady=(2, 10))
+        table = ttk.Frame(f)
+        table.pack(fill="both")
+        t = ttk.Treeview(table, columns=("folder", "repo", "note"), height=10, selectmode="extended")
+        for c, label, width in (("#0", "Found", 230), ("folder", "Folder", 130), ("repo", "GitHub repo", 200),
+                                ("note", "Result", 290)):
+            t.heading(c, text=label, anchor="w")
+            t.column(c, width=int(width * k), anchor="w")
+        t.tag_configure("dim", foreground=MUTED)
+        t.tag_configure("ok", foreground=COLORS["ok"])
+        t.tag_configure("update", foreground=COLORS["update"])
+        side = ttk.Scrollbar(table, command=t.yview)
+        t.configure(yscrollcommand=side.set)
+        side.pack(side="right", fill="y")
+        t.pack(fill="both")
+        group_bar = ttk.Frame(f)
+        group_bar.pack(fill="x", pady=(10, 0))
+        split_btn = ttk.Button(group_bar, text="Separate", command=lambda: separate())
+        split_btn.pack(side="left")
+        join_btn = ttk.Button(group_bar, text="Group together", command=lambda: join())
+        join_btn.pack(side="left", padx=8)
+        ttk.Label(group_bar, text="Hold Ctrl to select several", style="Muted.TLabel").pack(side="left")
+        row_bar = ttk.Frame(f)
+        row_bar.pack(fill="x", pady=(10, 0))
+        ttk.Label(row_bar, text="Repo for the selected mod").pack(side="left", padx=(0, 8))
+        box = ttk.Combobox(row_bar, font=font)
+        box.pack(side="left", fill="x", expand=True, ipady=3)
+        info = tk.StringVar()
+
+        def members(n):
+            return [r for r in rows if r["group"] == n]
+
+        def picked():
+            """Rows behind the selection. A group's own line stands for all its files."""
+            out = []
+            for x in t.selection():
+                for r in members(int(x[1:])) if x[0] == "g" else [rows[int(x[1:])]]:
+                    if r not in out:
+                        out.append(r)
+            return out
+
+        def tag_for(match, note):
+            return "dim" if not match else "ok" if note.startswith("Up to") else "update"
+
+        def fill(select=None):
+            opened = {x for x in t.get_children() if t.item(x, "open")}
+            fresh = not t.get_children()
+            t.delete(*t.get_children())
+            for n in dict.fromkeys(r["group"] for r in rows):
+                group = members(n)
+                repo, text = engine.group_summary(group)
+                parent = ""
+                if len(group) > 1:
+                    parent = f"g{n}"
+                    places = {r["folder"] for r in group}
+                    guessed = any(not r["match"] and not r.get("part") for r in group)
+                    name = repo.split("/")[1] if repo else min(map(row_stem, group), key=len)
+                    t.insert("", "end", iid=parent, text=f"{name} ({len(group)} files)", tags=(tag_for(repo, text),),
+                             open=guessed if fresh else parent in opened or select == parent,
+                             values=(places.pop() if len(places) == 1 else f"{len(places)} folders", repo or "-", text))
+                for r in group:
+                    t.insert(parent, "end", iid=f"r{rows.index(r)}", text=r["name"],
+                             tags=(tag_for(r["match"], r["note"]),), values=(r["folder"], r["repo"] or "-", r["note"]))
+            if not (select and t.exists(select)):
+                select = t.get_children()[0]
+            t.selection_set(select)
+            t.see(select)
+            count = len({r["repo"].lower() for r in rows if r["match"]})
+            track.configure(text=f"Track {count} mod{'s' * (count != 1)}")
+            track.state(["!disabled" if count else "disabled"])
+
+        def pick(_=None):
+            chosen = picked()
+            if chosen:
+                options = list(dict.fromkeys(x for r in chosen for x in r["options"]))
+                box.configure(values=options)
+                box.set(engine.group_summary(chosen)[0] or (options[0] if options else ""))
+            split_btn.state(["!disabled" if any(len(members(r["group"])) > 1 for r in chosen) else "disabled"])
+            join_btn.state(["!disabled" if len({r["group"] for r in chosen}) > 1 else "disabled"])
+
+        def next_group():
+            return max(r["group"] for r in rows) + 1
+
+        def separate():
+            chosen = [r for r in picked() if len(members(r["group"])) > 1]
+            whole = {n for n in {r["group"] for r in chosen} if all(r in chosen for r in members(n))}
+            for r in chosen:
+                rest = [x for x in members(r["group"]) if x is not r]
+                if not rest:
+                    continue
+                shared = r["match"] and any(x["repo"].lower() == r["repo"].lower() for x in rest)
+                if r["group"] not in whole and (shared or not r["match"]):
+                    r.update(repo="", match=None, note="Separated, set its repo below")
+                elif not r["match"]:
+                    r["note"] = "Not found on GitHub"
+                r.pop("part", None)
+                r["group"] = next_group()
+            fill(f"r{rows.index(chosen[0])}")
+
+        def join():
+            groups = {r["group"] for r in picked()}
+            repos = {r["repo"].lower() for n in groups for r in members(n) if r["match"]}
+            if len(repos) > 1:
+                info.set("Those are matched to different repos: " + ", ".join(sorted(repos)))
+                return
+            target = min(groups)
+            for r in rows:
+                if r["group"] in groups:
+                    r["group"] = target
+                    if repos and not r["match"]:
+                        r["note"] = "Grouped by you"
+            info.set("")
+            fill(f"g{target}")
+
+        def set_repo():
+            chosen, text = picked(), box.get().strip()
+            if not chosen:
+                return
+            here = t.selection()[0]
+            if not text:
+                for r in chosen:
+                    r.update(repo="", match=None, note="Left alone")
+                fill(here)
+                return
+            info.set(f"Checking {text}...")
+            for b in (check, track, split_btn, join_btn):
+                b.state(["disabled"])
+
+            def work():
+                try:
+                    engine.identify(chosen, text)
+                except AppError as e:
+                    return str(e)
+                # A file given a different repo from the rest of its group is a separate mod.
+                repo = next((r["repo"].lower() for r in chosen if r["match"]), "")
+                for n in {r["group"] for r in chosen}:
+                    if any(r not in chosen and r["match"] and r["repo"].lower() != repo for r in members(n)):
+                        new = next_group()
+                        for r in [x for x in members(n) if x in chosen]:
+                            r["group"] = new
+                            r.pop("part", None)
+                return ""
+
+            def done(problem):
+                if d.winfo_exists():
+                    info.set(problem)
+                    check.state(["!disabled"])
+                    fill(here)
+            background(work, done)
+        check = ttk.Button(row_bar, text="Check", command=set_repo)
+        check.pack(side="left", padx=(8, 0))
+        ttk.Label(f, textvariable=info, style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
+
+        def ok():
+            d.destroy()
+            background(lambda: engine.adopt(rows), say)
+        end = ttk.Frame(f)
+        end.pack(fill="x", pady=(10, 0))
+        track = ttk.Button(end, style="Main.TButton", command=ok)
+        track.pack(side="right")
+        ttk.Button(end, text="Cancel", command=d.destroy).pack(side="right", padx=8)
+        ttk.Button(end, text="Look in another folder", command=lambda: add_place(d)).pack(side="left")
+        ttk.Button(end, text="Where it looked", command=lambda: messagebox.showinfo(
+            APP, engine.report_text(), parent=d)).pack(side="left", padx=8)
+        t.bind("<<TreeviewSelect>>", pick)
+        fill()
+        run_dialog(d)
+
+    def progress(done, total):
+        events.put(("progress", done, total))
+
+    def install(asset=None, ask=False):
+        repo = selected()
+        if not repo:
+            return
+        m = engine.mods[repo]
+        if not isinstance(asset, dict):
+            try:
+                asset = choose_asset(m["latest"], m["pattern"])
+            except NeedsAssetChoice as e:
+                asset = pick_asset(repo, e.assets)
+                if not asset:
+                    return
+                m["pattern"] = asset_pattern(asset["name"])
+                engine.save()
+        if ask and m["layout"] == "download":
+            m["layout"] = "auto"
+        quick = not ask and engine.status(repo)[0] == "update"
+        say(f"Downloading {asset['name']}...")
+
+        def ready(plan):
+            # Updates with nothing new to decide go straight in.
+            if plan["mode"] == "install" and not (quick and not plan["ask"] and not plan["conflicts"]):
+                say("Choose where the files go.")
+                if not placement(plan):
+                    engine.discard(plan)
+                    say("Cancelled. Nothing was changed.")
+                    return
+
+            def done(text):
+                say(text)
+                if plan["mode"] == "download":
+                    open_path(engine.dir_for(repo, "downloads", plan["latest"]["label"]))
+            background(lambda: engine.apply(plan), done)
+        background(lambda: engine.prepare(repo, asset, progress), ready)
+
+    def open_path(path):
+        if path and Path(path).is_dir():
+            open_outside(path)
+
+    def update_all():
+        repos = [r for r in engine.mods if engine.status(r)[0] == "update"]
+        if not messagebox.askokcancel(APP, f"Update {len(repos)} mod(s)?\n\n" + "\n".join(repos), parent=root):
+            return
+
+        def work():
+            good, bad = 0, []
+            for r in repos:
+                try:
+                    engine.apply(engine.prepare(r, None, progress))
+                    good += 1
+                except Exception as e:  # one bad mod shouldn't stop the rest
+                    bad.append(f"{r}: {e}")
+            return good, bad
+
+        def done(result):
+            say(f"Updated {result[0]} of {len(repos)}.")
+            if result[1]:
+                messagebox.showwarning(APP, "These need your attention:\n\n" + "\n\n".join(result[1]), parent=root)
+        say("Updating...")
+        background(work, done)
+
+    def simple(fn, *args):
+        repo = selected()
+        if repo:
+            background(lambda: fn(repo, *args), say)
+
+    def toggle():
+        simple(engine.set_enabled, not engine.mods[selected()]["enabled"])
+
+    def rollback():
+        prev = engine.mods[selected()]["previous"]
+        if messagebox.askokcancel(APP, f"Go back to {prev['label']}?", parent=root):
+            simple(engine.rollback)
+
+    def uninstall():
+        repo = selected()
+        if messagebox.askokcancel(APP, f"Remove {repo}'s files from the game?\n\n"
+                                       "Settings files you edited are left in place.", parent=root):
+            simple(engine.uninstall)
+
+    def forget():
+        repo = selected()
+        if messagebox.askokcancel(APP, f"Uninstall {repo} and take it off your list?", parent=root):
+            simple(engine.uninstall, True)
+
+    def skip():
+        m = engine.mods[selected()]
+        m["skip"] = m["latest"]["id"]
+        engine.save()
+        refresh()
+
+    def open_folder():
+        m = engine.mods[selected()]
+        inst = m["installed"]
+        got = m.get("fetched")
+        open_path(got["path"] if got else inst.get("download") or (
+            inst["files"] and Path(inst["files"][0]["path"]).parent))
+
+    def more_menu():
+        m = engine.mods[selected()]
+        inst = m["installed"]
+        menu = tk.Menu(root, tearoff=0, bg=FIELD, fg=TEXT, activebackground=SEL,
+                       activeforeground=TEXT, disabledforeground=DIM, bd=0, font=font)
+
+        def item(label, cmd, on):
+            menu.add_command(label=label, command=cmd, state="normal" if on else "disabled")
+        item("Open on GitHub", lambda: open_outside("https://github.com/" + selected()), True)
+        item("Options", options_dialog, True)
+        menu.add_separator()
+        item("Open its folder", open_folder, inst and (inst["files"] or inst.get("download")))
+        item("Skip this version", skip, engine.status(selected())[0] in ("update", "unsure"))
+        item("I already have the latest installed", lambda: simple(engine.mark_installed),
+             m["latest"] and engine.status(selected())[0] != "ok")
+        item("Choose where its files go", lambda: install(ask=True), m["latest"])
+        menu.add_separator()
+        item("Uninstall", uninstall, inst)
+        item("Uninstall and remove from list", forget, True)
+        b = buttons["more"]
+        menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height() + int(4 * k))
+
+    buttons = {}
+    for name, label, cmd in (
+            ("install", "Install", install), ("toggle", "Disable", toggle), ("back", "Roll back", rollback),
+            ("more", "More", more_menu)):
+        buttons[name] = ttk.Button(acts, text=label, command=cmd,
+                                   style="Card.Main.TButton" if name == "install" else "Card.TButton")
+        buttons[name].pack(side="left", padx=(0, 8))
+
+    # dialogs
+    def dialog(title):
+        d = tk.Toplevel(root, bg=BG)
+        d.withdraw()
+        d.title(title)
+        d.transient(root)
+        d.resizable(False, False)
+        f = ttk.Frame(d, padding=18)
+        f.pack(fill="both", expand=True)
+        d.bind("<Escape>", lambda e: d.destroy())
+        return d, f
+
+    def run_dialog(d):
+        d.update_idletasks()
+        x = root.winfo_rootx() + (root.winfo_width() - d.winfo_reqwidth()) // 2
+        y = root.winfo_rooty() + (root.winfo_height() - d.winfo_reqheight()) // 3
+        d.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        dark_title(d)
+        d.deiconify()
+        d.wait_visibility()
+        d.grab_set()
+        d.focus_force()
+        root.wait_window(d)
+
+    def ok_cancel(d, f, label, ok):
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(16, 0))
+        ttk.Button(row, text=label, style="Main.TButton", command=ok).pack(side="right")
+        ttk.Button(row, text="Cancel", command=d.destroy).pack(side="right", padx=8)
+
+    def pick_asset(repo, assets):
+        d, f = dialog("Choose a download")
+        ttk.Label(f, text=f"{repo} has several files. Which one do you use?").pack(anchor="w")
+        ttk.Label(f, text="Your choice is remembered for future updates.", style="Muted.TLabel").pack(
+            anchor="w", pady=(0, 10))
+        ranked = sorted(assets, key=lambda a: -score_asset(a["name"]))
+        var, out = tk.IntVar(value=0), []
+        for i, a in enumerate(ranked[:15]):
+            ttk.Radiobutton(f, text=f"{a['name']}   ({a['size'] / 1048576:.1f} MB)", value=i,
+                            variable=var).pack(anchor="w", pady=2)
+
+        def ok():
+            out.append(ranked[var.get()])
+            d.destroy()
+        ok_cancel(d, f, "Download", ok)
+        run_dialog(d)
+        return out[0] if out else None
+
+    def placement(plan):
+        """Show where every file goes and let the user change it. True means go ahead."""
+        repo = plan["repo"]
+        rules = dict(engine.mods[repo].get("rules", {}))
+        d, f = dialog("Where the files go")
+        ttk.Label(f, text=f"{repo}  {plan['latest']['label']}", style="Title.TLabel").pack(anchor="w")
+        note = tk.StringVar()
+        ttk.Label(f, textvariable=note, style="Muted.TLabel", wraplength=int(800 * k), justify="left").pack(
+            anchor="w", pady=(2, 10))
+        table = ttk.Frame(f)
+        table.pack(fill="both")
+        t = ttk.Treeview(table, columns=("to",), height=12, selectmode="extended")
+        t.heading("#0", text="File in this mod", anchor="w")
+        t.heading("to", text="Goes to", anchor="w")
+        t.column("#0", width=int(430 * k))
+        t.column("to", width=int(380 * k), anchor="w")
+        for tag, color in (("ask", COLORS["update"]), ("skip", MUTED), ("rule", COLORS["got"])):
+            t.tag_configure(tag, foreground=color)
+        side = ttk.Scrollbar(table, command=t.yview)
+        t.configure(yscrollcommand=side.set)
+        side.pack(side="right", fill="y")
+        t.pack(fill="both")
+
+        def where_text(e):
+            if e["dest"]:
+                return engine.short(Path(e["dest"]).parent)
+            return {"ask": "You choose (ignored if you don't)", "skip": "Not needed"}.get(e["why"], "Ignored")
+
+        def fill():
+            chosen, first = t.selection(), not t.get_children()
+            opened = {x for x in all_rows() if t.item(x, "open")}
+            t.delete(*t.get_children())
+            inside = {}
+            for e in plan["entries"]:
+                parts = e["rel"].split("/")
+                for n in range(1, len(parts)):
+                    here = "/".join(parts[:n]) + "/"
+                    inside.setdefault(here, []).append(e)
+                    if not t.exists(here):
+                        t.insert("/".join(parts[:n - 1]) + "/" if n > 1 else "", "end", iid=here,
+                                 text=parts[n - 1] + "/", open=first or here in opened)
+                t.insert("/".join(parts[:-1]) + "/" if len(parts) > 1 else "", "end", iid=e["rel"],
+                         text=parts[-1], values=(where_text(e),), tags=(e["why"],))
+            for here, group in inside.items():
+                texts, whys = {where_text(e) for e in group}, {e["why"] for e in group}
+                t.item(here, values=(texts.pop() if len(texts) == 1 else "Mixed, open to see",),
+                       tags=("ask" if "ask" in whys else whys.pop() if len(whys) == 1 else "",))
+            t.selection_set([x for x in chosen if t.exists(x)])
+            if plan["conflicts"]:
+                note.set("Can't install yet, these files belong to another mod: "
+                         + ", ".join(plan["conflicts"][:6]))
+            else:
+                note.set(plan["note"] or "Everything was recognised. Change anything you like, or just install.")
+            if len(note.get()) < 110:
+                note.set(note.get() + "\n")     # keep two lines so the buttons don't jump
+            go.state(["disabled" if plan["conflicts"] or not plan["items"] else "!disabled"])
+
+        def all_rows(parent=""):
+            for x in t.get_children(parent):
+                yield x
+                yield from all_rows(x)
+
+        def send(target):
+            picked = t.selection()
+            if not picked:
+                messagebox.showinfo(APP, "Select one or more files or folders in the list first.", parent=d)
+                return
+            if target == "other":
+                p = filedialog.askdirectory(parent=d, initialdir=expand(engine.settings["game"]))
+                if not p:
+                    return
+                target = "path:" + os.path.normpath(p)
+            for x in picked:
+                key = rule_key(x)
+                for old in [o for o in rules if o == key or (key.endswith("/") and o.startswith(key))]:
+                    del rules[old]
+                if target:
+                    rules[key] = target
+            engine.replan(plan, rules)
+            fill()
+
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(10, 0))
+        ttk.Label(row, text="Send selected to").pack(side="left", padx=(0, 8))
+        for label, target in (("Root", "root"), ("mods", "mods"), ("plugins", "plugins"), ("scripts", "scripts"),
+                              ("Other folder", "other"), ("Ignore", "ignore"), ("Automatic", None)):
+            ttk.Button(row, text=label, width=-6, command=lambda x=target: send(x)).pack(side="left", padx=(0, 6))
+        remember = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Remember this for the mod's future updates", variable=remember).pack(
+            anchor="w", pady=(12, 0))
+        yes = []
+
+        def finish(just_download):
+            if just_download:
+                plan.update(mode="download", conflicts=[])
+                if remember.get():
+                    engine.mods[repo]["layout"] = "download"
+            else:
+                for rel in plan["ask"]:
+                    rules[rule_key(rel)] = "ignore"
+                engine.replan(plan, rules)
+                if remember.get():
+                    engine.mods[repo]["rules"] = rules
+            engine.save()
+            yes.append(1)
+            d.destroy()
+        end = ttk.Frame(f)
+        end.pack(fill="x", pady=(12, 0))
+        go = ttk.Button(end, text="Install", style="Main.TButton", command=lambda: finish(False))
+        go.pack(side="right")
+        ttk.Button(end, text="Just download", command=lambda: finish(True)).pack(side="right", padx=8)
+        ttk.Button(end, text="Cancel", command=d.destroy).pack(side="right")
+        fill()
+        run_dialog(d)
+        return bool(yes)
+
+    def options_dialog():
+        repo = selected()
+        m = engine.mods[repo]
+        d, f = dialog("Options")
+        ttk.Label(f, text=repo, style="Title.TLabel").pack(anchor="w", pady=(0, 10))
+        pre = tk.BooleanVar(value=m["prerelease"])
+        ttk.Checkbutton(f, text="Include pre-releases", variable=pre).pack(anchor="w")
+        ttk.Label(f, text="How to install").pack(anchor="w", pady=(14, 2))
+        layout = tk.StringVar(value=m["layout"])
+        for key, label in LAYOUTS.items():
+            ttk.Radiobutton(f, text=label, value=key, variable=layout).pack(anchor="w")
+        ttk.Label(f, text="Folder, for the one-folder option").pack(anchor="w", pady=(14, 2))
+        folder = tk.StringVar(value=m["folder"])
+        ttk.Entry(f, textvariable=folder, width=60, font=font).pack(fill="x", ipady=3)
+        ttk.Label(f, text="Which download to use, * matches anything (blank = decide for me)").pack(
+            anchor="w", pady=(14, 2))
+        pattern = tk.StringVar(value=m["pattern"])
+        ttk.Entry(f, textvariable=pattern, font=font).pack(fill="x", ipady=3)
+
+        def ok():
+            recheck = pre.get() != m["prerelease"]
+            m.update(prerelease=pre.get(), layout=layout.get(), folder=folder.get().strip(),
+                     pattern=pattern.get().strip())
+            engine.save()
+            d.destroy()
+            if recheck:
+                background(lambda: engine.check(repo))
+        ok_cancel(d, f, "Save", ok)
+        run_dialog(d)
+
+    def pick_root(parent):
+        """Ask for the launcher's folder, catching the usual wrong picks. None if cancelled."""
+        p = filedialog.askdirectory(parent=parent, title="Choose your launcher's main folder", mustexist=True)
+        if not p:
+            return None
+        p = Path(os.path.normpath(p))
+        up = p
+        while up.name.lower() in KNOWN_DIRS | {"bin"} and up.parent != up:
+            up = up.parent
+        if up != p:
+            if messagebox.askyesno(APP, f"{p.name} is a folder inside your launcher's folder.\n\n"
+                                        f"Use this one instead?\n{up}", parent=parent):
+                p = up
+        elif not (any(p.glob("*.exe")) or any((p / "bin").glob("*.exe"))
+                  or any((b / d).is_dir() for b in (p, p / "bin") for d in KNOWN_DIRS)):
+            if not messagebox.askyesno(APP, "This doesn't look like a launcher folder. It has no .exe and no "
+                                            f"mods, plugins or scripts folder.\n\nUse it anyway?\n{p}",
+                                       parent=parent):
+                return None
+        return p
+
+    def token_fields(f):
+        """Explanation, steps and box for a GitHub token. Returns the box's value."""
+        ttk.Label(f, justify="left", wraplength=int(560 * k), style="Muted.TLabel",
+                  text="Without a token, GitHub allows 60 checks an hour. With a free one it's 5,000, which helps "
+                       "if you have a lot of mods.").pack(anchor="w", pady=(2, 8))
+        ttk.Label(f, justify="left", wraplength=int(560 * k),
+                  text="1.  Press Get a token and sign in to GitHub.\n"
+                       "2.  Type any name and choose when it expires.\n"
+                       "3.  Leave the access and permission settings alone. None are needed.\n"
+                       "4.  Press Generate token, copy it and paste it here.").pack(anchor="w")
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(10, 0))
+        value, show = tk.StringVar(), tk.BooleanVar()
+        ttk.Button(row, text="Get a token", command=lambda: open_outside(TOKEN_PAGE)).pack(
+            side="left", padx=(0, 8))
+        box = ttk.Entry(row, textvariable=value, show="\u2022", font=font, width=44)
+        box.pack(side="left", fill="x", expand=True, ipady=3)
+        ttk.Checkbutton(row, text="Show", variable=show, command=lambda: box.configure(
+            show="" if show.get() else "\u2022")).pack(side="left", padx=(8, 0))
+        ttk.Label(f, justify="left", wraplength=int(560 * k), style="Muted.TLabel",
+                  text="Your token is saved only on this PC" + (", encrypted by Windows" if WINDOWS else "")
+                       + ". It's never sent to anyone except GitHub. Don't share it with anyone.").pack(
+            anchor="w", pady=(8, 0))
+        return value
+
+    def try_token(d, token, info, button, then):
+        """Check a token with GitHub, save it, then carry on."""
+        info.set("Checking the token with GitHub...")
+        button.state(["disabled"])
+
+        def work():
+            try:
+                check_token(token)
+                engine.save_token(token)
+            except AppError as e:
+                return str(e)
+            return ""
+
+        def done(problem):
+            if d.winfo_exists():
+                button.state(["!disabled"])
+                info.set(problem)
+                if not problem:
+                    then()
+        background(work, done)
+
+    def first_run():
+        """Shown until a folder is chosen. Closing it closes the app."""
+        d, f = dialog("Welcome")
+        d.unbind("<Escape>")
+        ttk.Label(f, text="1. Choose your launcher's folder", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(f, justify="left", wraplength=int(560 * k), style="Muted.TLabel",
+                  text="Pick the main folder of the launcher you play GTA 6 with. It's the one that has mods, "
+                       "plugins and scripts in it, or a bin folder with those inside.").pack(anchor="w", pady=(2, 8))
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+        chosen, finished, shown = [], [], tk.StringVar(value="No folder chosen yet")
+
+        def choose():
+            if p := pick_root(d):
+                chosen[:] = [p]
+                shown.set(str(p))
+                go.state(["!disabled"])
+        ttk.Button(row, text="Choose folder", command=choose).pack(side="left", padx=(0, 10))
+        ttk.Label(row, textvariable=shown, wraplength=int(420 * k)).pack(side="left")
+
+        ttk.Label(f, text="2. Add a GitHub token (optional)", style="Title.TLabel").pack(anchor="w", pady=(22, 0))
+        token, info = token_fields(f), tk.StringVar()
+        ttk.Label(f, textvariable=info, foreground=COLORS["update"], wraplength=int(560 * k),
+                  justify="left").pack(anchor="w", pady=(8, 0))
+
+        def finish():
+            finished.append(1)
+            d.destroy()
+
+        def ok():
+            text = token.get().strip()
+            if text:
+                try_token(d, text, info, go, finish)
+            else:
+                finish()
+        end = ttk.Frame(f)
+        end.pack(fill="x", pady=(10, 0))
+        go = ttk.Button(end, text="Continue", style="Main.TButton", command=ok)
+        go.pack(side="right")
+        go.state(["disabled"])
+        ttk.Button(end, text="Quit", command=d.destroy).pack(side="right", padx=8)
+        ttk.Label(end, text="You can change both later in Settings.", style="Muted.TLabel").pack(side="left")
+        run_dialog(d)
+        if not finished:
+            close()
+            return
+        engine.settings.update(detect_style(chosen[0]), game=str(chosen[0]))
+        engine.save()
+        say(f"Using {chosen[0]}")
+        if messagebox.askyesno(APP, "Look for mods you already have in this folder?", parent=root):
+            scan()
+
+    def token_dialog(parent):
+        d, f = dialog("GitHub token")
+        d.transient(parent)
+        ttk.Label(f, text="GitHub token", style="Title.TLabel").pack(anchor="w")
+        if TOKEN["saved"]:
+            ttk.Label(f, text="GitHub rejected your saved token. It may have expired, so add a new one."
+                      if TOKEN["rejected"] else "You have a token saved. Paste a new one to replace it.",
+                      foreground=COLORS["update" if TOKEN["rejected"] else "ok"]).pack(anchor="w", pady=(4, 0))
+        token, info = token_fields(f), tk.StringVar()
+        ttk.Label(f, textvariable=info, foreground=COLORS["update"], wraplength=int(560 * k),
+                  justify="left").pack(anchor="w", pady=(8, 0))
+
+        def ok():
+            if token.get().strip():
+                try_token(d, token.get().strip(), info, go, d.destroy)
+            else:
+                info.set("Paste a token first.")
+
+        def remove():
+            try:
+                engine.save_token("")
+            except AppError as e:
+                info.set(str(e))
+                return
+            d.destroy()
+        end = ttk.Frame(f)
+        end.pack(fill="x", pady=(10, 0))
+        go = ttk.Button(end, text="Save token", style="Main.TButton", command=ok)
+        go.pack(side="right")
+        ttk.Button(end, text="Cancel", command=d.destroy).pack(side="right", padx=8)
+        if TOKEN["saved"]:
+            ttk.Button(end, text="Remove token", command=remove).pack(side="left")
+        run_dialog(d)
+
+    def settings_dialog():
+        d, f = dialog("Settings")
+        st = engine.settings
+        game, dll, plug, scr, loader = (tk.StringVar(value=st[x]) for x in (
+            "game", "dlls", "plugins", "scripts", "loader"))
+        start = tk.BooleanVar(value=st["check_on_start"])
+        ttk.Label(f, text="Root folder (your launcher's main folder)").pack(anchor="w")
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(2, 12))
+        ttk.Entry(row, textvariable=game, width=58, font=font).pack(side="left", fill="x", expand=True, ipady=3)
+
+        def browse():
+            if p := filedialog.askdirectory(parent=d, initialdir=game.get() or None):
+                game.set(os.path.normpath(p))
+                use_style(detect_style(p))
+        ttk.Button(row, text="Browse", command=browse).pack(side="left", padx=(8, 0))
+
+        def use_style(style):
+            for key, var in (("dlls", dll), ("plugins", plug), ("scripts", scr), ("loader", loader)):
+                var.set(style[key])
+        styles = ttk.Frame(f)
+        styles.pack(fill="x", pady=(0, 12))
+        ttk.Label(styles, text="Folder style").pack(side="left", padx=(0, 8))
+        for label, pre in (("root/mods (VODKA)", ""), ("root/bin/mods (LarpCity)", "bin/")):
+            ttk.Button(styles, text=label, command=lambda b=pre: use_style({
+                "dlls": b + "mods", "plugins": b + "plugins", "scripts": b + "scripts",
+                "loader": loader.get()})).pack(side="left", padx=(0, 8))
+        for label, var in ((".dll mods and file replacements go in", dll), (".asi plugins go in", plug),
+                           ("Lua and Luau scripts go in", scr),
+                           ("Loader files like dinput8.dll go in (. means the root folder)", loader)):
+            ttk.Label(f, text=label).pack(anchor="w")
+            ttk.Entry(f, textvariable=var, font=font).pack(fill="x", ipady=3, pady=(2, 10))
+        ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=int(520 * k),
+                  text="The style is picked for you when you browse to a folder. Use names inside the root "
+                       "folder, or full paths.").pack(anchor="w")
+        ttk.Checkbutton(f, text="Check for updates when the app opens", variable=start).pack(
+            anchor="w", pady=(12, 0))
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(12, 0))
+        about = tk.StringVar()
+
+        def tell():
+            about.set("Rejected by GitHub, add a new one" if TOKEN["rejected"] else "Saved on this PC"
+                      if TOKEN["saved"] else "Using GITHUB_TOKEN from your system" if github_token()
+                      else "Not set (optional)")
+
+        def edit_token():
+            token_dialog(d)
+            if d.winfo_exists():
+                d.grab_set()
+                tell()
+        ttk.Button(row, text="GitHub token", command=edit_token).pack(side="left", padx=(0, 10))
+        ttk.Label(row, textvariable=about, style="Muted.TLabel").pack(side="left")
+        tell()
+
+        def ok():
+            if game.get() and not expand(game.get()).is_dir():
+                messagebox.showerror(APP, "That folder doesn't exist.", parent=d)
+                return
+            fresh = game.get().strip() and game.get().strip() != st["game"]
+            st.update(game=game.get().strip(), plugins=plug.get().strip() or "plugins",
+                      scripts=scr.get().strip() or "scripts",
+                      dlls=dll.get().strip() or "mods", loader=loader.get().strip() or ".", check_on_start=start.get())
+            engine.save()
+            d.destroy()
+            if fresh and not busy["n"] and messagebox.askyesno(
+                    APP, "Look for mods you already have in this folder?", parent=root):
+                scan()
+        ok_cancel(d, f, "Save", ok)
+        run_dialog(d)
+
+    tree.bind("<<TreeviewSelect>>", lambda e: (show_notes(), refresh_buttons()))
+    tree.bind("<Double-1>", lambda e: selected() and open_outside("https://github.com/" + selected()))
+
+    def close():
+        if busy["n"] and not messagebox.askokcancel(APP, "Still working. Close anyway?", parent=root):
+            return
+        root.destroy()
+        pool.shutdown(wait=True, cancel_futures=True)
+    root.protocol("WM_DELETE_WINDOW", close)
+
+    for leftover in engine.data.glob("work-*"):
+        shutil.rmtree(leftover, ignore_errors=True)
+    refresh()
+    dark_title(root)
+    root.deiconify()
+    root.after(80, pump)
+    if not engine.settings["game"]:
+        root.after(100, first_run)
+    elif engine.settings["check_on_start"]:
+        root.after(300, check_all)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    if sys.version_info < (3, 9):
+        sys.exit("Python 3.9 or newer is needed.")
+    run_gui(Engine())

@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.venv/
+
+# Built programs: attach these to a GitHub release instead
+*.exe
+*.tar.gz
+
+# Portable data folder: holds your mod list and saved token
+GTA6ModManager-data/
