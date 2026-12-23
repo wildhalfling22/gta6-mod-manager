@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest something GTA 6 Mod Manager could do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like the app to do?
+      description: Say what you want and what you'd use it for.
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Examples, pictures or how you do it now.

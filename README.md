@@ -68,7 +68,9 @@ A token raises GitHub's limit from 60 to 5,000 checks an hour. Add one in **Sett
 
 ## Problems
 
-[Report a bug](../../issues/new?template=bug_report.yml) with your system, your launcher and a link to the mod. Never paste your GitHub token there.
+In the app, open **Settings > Help**. It fills in a bug report or feature request for you on GitHub, and takes your token, user name, folder locations and the names of private mods out of the log first. Nothing is sent until you submit it.
+
+You can also [write one yourself](../../issues/new/choose). Never paste your GitHub token there.
 
 ## License
 

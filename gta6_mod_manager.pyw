@@ -9,10 +9,12 @@ from 60 checks an hour to 5,000.
 """
 import difflib
 import fnmatch
+import getpass
 import hashlib
 import html
 import io
 import json
+import logging
 import os
 import platform
 import queue
@@ -39,6 +41,7 @@ APP = "GTA 6 Mod Manager"
 VERSION = "0.10.0"
 HOME_REPO = "wildhalfling22/gta6-mod-manager"     # where the app's own releases are
 API = "https://api.github.com"
+LOG = logging.getLogger("gta6-mod-manager")
 WINDOWS = os.name == "nt"
 MAX_UNPACKED = 20 * 1024 ** 3
 SCAN_RELEASES = 10                  # how many versions back a scan compares
@@ -924,6 +927,7 @@ class Engine:
                                "folder": "", "rules": {}, "fetched": None, "enabled": True, "latest": None, "installed": None,
                                "previous": None, "skip": None, "error": None}
             self.save()
+        LOG.info("On the list: %s", repo)
         return repo
 
     def check(self, repo):
@@ -936,6 +940,8 @@ class Engine:
             latest, error = mod["latest"], str(e)
         except (KeyError, TypeError, IndexError):
             latest, error = mod["latest"], "GitHub sent an unexpected reply"
+        if error:
+            LOG.warning("Checking %s: %s", repo, error)
         with self.lock:
             mod["latest"], mod["error"] = latest, error
             self.save()
@@ -973,7 +979,8 @@ class Engine:
             ctx = self._scan_begin()
             try:
                 return (self._spot_changed if inst["files"] else self._spot_new)(repo, mod, inst, releases, ctx)
-            except (AppError, OSError):
+            except (AppError, OSError) as e:
+                LOG.warning("Comparing the files of %s: %s", repo, e)
                 return None     # offline, or a file is in use: the next check tries again
             finally:
                 shutil.rmtree(ctx["dir"], ignore_errors=True)
@@ -2166,6 +2173,199 @@ def icon_png(n):
     return png(n, n, pixel)
 
 
+# ----------------------------------------------------- log and reports ----
+
+URL_LIMIT = 7000        # GitHub refuses addresses much longer than this
+
+
+def package_name():
+    return "source" if not FROZEN else ".exe" if WINDOWS else "AppImage" if IN_APPIMAGE else ".tar.gz"
+
+
+def system_name():
+    if not WINDOWS:
+        try:
+            for line in Path("/etc/os-release").read_text("utf-8").splitlines():
+                if line.startswith("PRETTY_NAME="):
+                    return line.split("=", 1)[1].strip("\"'")
+        except (OSError, ValueError):
+            pass
+        return "Linux"
+    build = platform.version()      # Windows 11 still calls itself 10 in some places
+    new = build.startswith("10.0.") and build.split(".")[2].isdigit() and int(build.split(".")[2]) >= 22000
+    return f"Windows {'11' if new else platform.release()} ({build})"
+
+
+def start_log(engine):
+    """Log to one file in the app's data folder. Each start lists the mods, so names can be hidden later."""
+    LOG.setLevel(logging.INFO)
+    LOG.propagate = False
+    path = engine.data / "log.txt"
+    try:
+        if path.exists() and path.stat().st_size > 300_000:
+            os.replace(path, engine.data / "log-old.txt")
+        out = logging.FileHandler(path, encoding="utf-8", errors="replace")
+        out.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    except OSError:
+        out = logging.NullHandler()
+    LOG.addHandler(out)
+    LOG.info("Started %s %s (%s) on %s", APP, VERSION, package_name(), system_name())
+    for repo in list(engine.mods):
+        LOG.info("On the list: %s", repo)
+
+
+def is_public(repo):
+    """Can anyone open this repo? Asked without a token. Counts as private when unsure."""
+    try:
+        req = urllib.request.Request("https://github.com/" + repo, method="HEAD",
+                                     headers={"User-Agent": f"GTA6ModManager/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return r.status == 200
+    except (OSError, ValueError):
+        return False
+
+
+class Scrubber:
+    """Takes private details out of text before it leaves the PC."""
+
+    def __init__(self, engine, private=()):
+        self.words = []         # (pattern, replacement), most specific first
+        for i, repo in enumerate(sorted(private), 1):
+            name = f"private-mod-{i}"
+            self._add(repo, name)
+            if len(repo.split("/")[1]) > 3:
+                self._add(repo.split("/")[1], name, whole=True)
+        for token in {TOKEN["saved"], os.environ.get("GITHUB_TOKEN", "").strip()} - {""}:
+            self._add(token, "<token>")
+        folders = [(engine.data, "<app data>"), (PROGRAM.parent, "<app folder>"), (Path.home(), "~")]
+        if engine.settings["game"]:
+            folders.append((expand(engine.settings["game"]), "<launcher folder>"))
+        folders += [(Path(x), f"<mod folder {i}>") for i, x in enumerate(engine.settings.get("extra", []), 1)]
+        for path, name in sorted(folders, key=lambda x: -len(str(x[0]))):
+            if len(path.parts) > 1:
+                # Slashes can be either way round, and are doubled inside quoted text.
+                parts = [re.escape(x) for x in re.split(r"[\\/]+", str(path).rstrip("\\/"))]
+                self.words.append((re.compile(r"[\\/]+".join(parts) + r"(?![\w-])", re.I), name))
+        for get, name in ((getpass.getuser, "<user>"), (platform.node, "<pc>")):
+            try:
+                word = get()
+            except (OSError, KeyError, ImportError):
+                continue
+            if len(word) > 2 and word.lower() not in ("root", "user", "admin", "mods", "game", "games", "windows",
+                                                      "linux", "localhost", "steam"):
+                self._add(word, name, whole=True)
+
+    def _add(self, word, name, whole=False):
+        edge = r"(?<![\w]){}(?![\w])" if whole else "{}"
+        self.words.append((re.compile(edge.format(re.escape(word)), re.I), name))
+
+    def clean(self, text):
+        for pattern, name in self.words:
+            text = pattern.sub(lambda m, name=name: name, text)
+        text = re.sub(r"\b(?:gh[a-z]_\w{10,}|github_pat_\w{10,})", "<token>", text)
+        text = re.sub(r"(?i)\b(bearer|authorization:?|token=)\s*(?!<)[\w.\-]{10,}", r"\1 <token>", text)
+        text = re.sub(r"(https?://)[^\s/@]+@", r"\1", text)                    # name:password@site
+        text = re.sub(r"(https?://[^\s?#\"']+)\?[^\s\"')]+", r"\1", text)       # signed download links
+        text = re.sub(r"[\w.+-]+@[\w-]+\.[\w.-]+", "<email>", text)
+        # Windows user names can have spaces in them.
+        text = re.sub(r"(?i)([a-z]:[\\/]+users[\\/]+)(?!<)[^\\/\"'<>:|\n]+(?=[\\/])", r"\1<user>", text)
+        return re.sub(r"(?i)([\\/](?:users|home|media)[\\/]+)(?!<)[^\\/\s\"':<>|]+", r"\1<user>", text)
+
+
+def make_report(engine):
+    """{"text": the whole cleaned report, "summary": its first part, "log": the rest, "scrub": Scrubber,
+    "public": repos that may be named}. Asks GitHub which repos are public, so not for the UI thread."""
+    try:
+        log = (engine.data / "log.txt").read_text("utf-8", "replace")
+    except OSError:
+        log = ""
+    repos = set(engine.mods) | set(re.findall(r"^\S+ \S+ INFO On the list: (\S+/\S+)$", log, re.M))
+    with ThreadPoolExecutor(8) as pool:
+        public = {r for r, seen in zip(sorted(repos), pool.map(is_public, sorted(repos))) if seen}
+    scrub = Scrubber(engine, repos - public)
+    st = engine.settings
+    lines = [f"{APP} {VERSION} ({package_name()})", f"System: {system_name()}, {platform.machine()}"]
+    if not WINDOWS:
+        lines.append("Desktop: " + (os.environ.get("XDG_CURRENT_DESKTOP") or "unknown") + ", "
+                     + (os.environ.get("XDG_SESSION_TYPE") or "unknown"))
+    lines += [f"Python: {platform.python_version()}",
+              "GitHub token: " + ("rejected" if TOKEN["rejected"] else "set" if github_token() else "not set"),
+              f"Folders: dll={st['dlls']} asi={st['plugins']} scripts={st['scripts']} loader={st['loader']}"
+              + ("" if st["game"] else ", no launcher folder chosen"),
+              "", f"Mods: {len(engine.mods)}"]
+    for repo, m in sorted(engine.mods.items()):
+        inst, latest = m["installed"], m["latest"]
+        lines.append(f"- {repo}: {engine.status(repo)[1]}. Installed {inst['label'] if inst else 'none'}, latest "
+                     f"{latest['label'] if latest else 'unknown'}, {len(inst['files']) if inst else 0} files, "
+                     f"layout {m['layout']}")
+    summary, log = scrub.clean("\n".join(lines)), scrub.clean(log).strip()
+    return {"summary": summary, "log": log, "text": f"{summary}\n\nLog\n{log}\n", "scrub": scrub, "public": public}
+
+
+def issue_url(template, **fields):
+    return f"https://github.com/{HOME_REPO}/issues/new?" + urllib.parse.urlencode(
+        {"template": template, **{k: v for k, v in fields.items() if v}})
+
+
+def bug_url(engine, report, what="", repo=""):
+    """(address of a filled-in bug report, whether the whole log fitted)"""
+    st, scrub = engine.settings, report["scrub"]
+    style = "root/bin/mods" if st["dlls"].startswith("bin/") else "root/" + st["dlls"]
+    what = scrub.clean(what.strip())[:1500]
+    fields = dict(title=what.splitlines()[0][:80] if what else "", what=what,
+                  system=f"{report['summary'].splitlines()[1][8:]}, {package_name()}", version=VERSION,
+                  launcher=scrub.clean(f"Mods are in {style}"),
+                  mod=f"https://github.com/{repo}" if repo in report["public"] else "")
+    log = report["log"].splitlines()
+    keep = len(log)
+    while True:
+        cut = [] if keep == len(log) else ["(older lines left out)"]
+        url = issue_url("bug_report.yml", **fields, log="\n".join(
+            [report["summary"], "", "Log", *cut, *(log[-keep:] if keep else [])]))
+        if len(url) <= URL_LIMIT:
+            return url, keep == len(log)
+        if not keep:
+            break
+        keep = keep * 3 // 4
+    fields["what"] = what[:500]     # a huge mod list: leave the details to the saved file
+    return issue_url("bug_report.yml", **fields), False
+
+
+def feature_url(engine, idea):
+    idea = Scrubber(engine).clean(idea.strip())[:3000]
+    while True:
+        url = issue_url("feature_request.yml", title=idea.splitlines()[0][:80] if idea else "", idea=idea)
+        if len(url) <= URL_LIMIT:
+            return url
+        idea = idea[:len(idea) * 3 // 4]
+
+
+def open_long_url(engine, url):
+    """Windows cuts long addresses short, so there a small page passes the browser on to it."""
+    if WINDOWS and len(url) > 2000:
+        page = engine.data / "open-github.html"
+        try:
+            page.write_text(f'<!DOCTYPE html><meta charset="utf-8"><title>Opening GitHub</title>'
+                            f'<meta http-equiv="refresh" content="0;url={html.escape(url)}">'
+                            f'<a href="{html.escape(url)}">Continue to GitHub</a>', "utf-8")
+            url = str(page)
+        except OSError:
+            pass
+    open_outside(url)
+
+
+def save_report(engine, text):
+    folder = Path.home() / "Downloads"
+    if not folder.is_dir():
+        folder = engine.data
+    path = folder / f"gta6-mod-manager-log-{datetime.now():%Y-%m-%d-%H%M%S}.txt"
+    try:
+        path.write_text(text, "utf-8")
+    except OSError as e:
+        raise AppError(f"Couldn't save the log: {e}") from None
+    return path
+
+
 # ------------------------------------------------------- Linux desktop ----
 
 def folder_commands(title, start, window):
@@ -2361,6 +2561,16 @@ def run_gui(engine):
 
     s.layout("TEntry", [("Field.bg", {"sticky": "nsew", "children": [
         ("Entry.padding", {"sticky": "nsew", "children": [("Entry.textarea", {"sticky": "nsew"})]})]})])
+    s.configure("TNotebook", background=BG, bordercolor=BG, lightcolor=BG, darkcolor=BG, borderwidth=0,
+                tabmargins=0, padding=0)
+    s.layout("TNotebook", [("Notebook.client", {"sticky": "nsew"})])
+    s.layout("TNotebook.Tab", [("Notebook.tab", {"sticky": "nsew", "children": [
+        ("Notebook.padding", {"sticky": "nsew", "children": [("Notebook.label", {"sticky": ""})]})]})])
+    s.configure("TNotebook.Tab", background=BG, foreground=MUTED, padding=(int(16 * k), int(8 * k)), font=bold,
+                bordercolor=BG, lightcolor=BG, borderwidth=0)
+    s.map("TNotebook.Tab", background=[("selected", SEL)], foreground=[("selected", TEXT), ("active", TEXT)],
+          lightcolor=[("selected", SEL)], padding=[("selected", (int(16 * k), int(8 * k)))],
+          expand=[("selected", (0, 0, 0, 0))])
     s.configure("TEntry", padding=(int(10 * k), int(5 * k)))
     s.layout("TCombobox", [("Field.bg", {"sticky": "nsew", "children": [
         ("Combobox.downarrow", {"side": "right", "sticky": "ns"}),
@@ -2462,6 +2672,7 @@ def run_gui(engine):
                     show_progress(0)
                     if err:
                         say("")
+                        LOG.error("%s", err, exc_info=None if isinstance(err, AppError) else err)
                         text = str(err) if isinstance(err, AppError) else f"Unexpected problem: {err!r}"
                         messagebox.showerror(APP, text, parent=root)
                     elif done:
@@ -2469,10 +2680,19 @@ def run_gui(engine):
                     refresh()
         except queue.Empty:
             pass
-        root.after(80, pump)
+        finally:
+            root.after(80, pump)
 
     def say(text):
         status.set(text)
+        if text and not text.startswith("Identifying mods"):
+            LOG.info("%s", text)
+
+    def crashed(kind, err, trace):
+        """A bug in the window itself. Without this it would pass unseen."""
+        LOG.error("Unexpected problem", exc_info=(kind, err, trace))
+        messagebox.showerror(APP, f"Unexpected problem: {err!r}\n\nYou can report it in Settings > Help.")
+    root.report_callback_exception = crashed
 
     # layout
     side_pad = int(20 * k)
@@ -2481,11 +2701,10 @@ def run_gui(engine):
     ttk.Label(top, image=icons[1]).pack(side="left", padx=(0, int(10 * k)))
     ttk.Label(top, text=APP, style="Title.TLabel").pack(side="left")
     ttk.Label(top, text=VERSION, style="Muted.TLabel").pack(side="left", padx=int(10 * k), pady=(int(4 * k), 0))
-    ttk.Button(top, text="About", command=lambda: about_dialog()).pack(side="right")
-    ttk.Button(top, text="Settings", command=lambda: settings_dialog()).pack(side="right", padx=(0, int(8 * k)))
+    ttk.Button(top, text="Settings", command=lambda: settings_dialog()).pack(side="right")
     scan_btn = ttk.Button(top, text="Find installed mods", command=lambda: scan())
     scan_btn.pack(side="right", padx=int(8 * k))
-    app_btn = ttk.Button(top, style="Main.TButton", command=lambda: about_dialog())     # shown when there's an update
+    app_btn = ttk.Button(top, style="Main.TButton", command=lambda: settings_dialog("About"))     # shown when there's an update
 
     addbar = ttk.Frame(root, padding=(side_pad, 0, side_pad, int(14 * k)))
     addbar.pack(fill="x")
@@ -3023,6 +3242,8 @@ def run_gui(engine):
 
         def done(result):
             say(f"Updated {result[0]} of {len(repos)}.")
+            for problem in result[1]:
+                LOG.error("Updating %s", problem)
             if result[1]:
                 messagebox.showwarning(APP, "These need your attention:\n\n" + "\n\n".join(result[1]), parent=root)
         say("Updating...")
@@ -3448,12 +3669,25 @@ def run_gui(engine):
             ttk.Button(end, text="Remove token", command=remove).pack(side="left")
         run_dialog(d)
 
-    def settings_dialog():
-        d, f = dialog("Settings")
+    def settings_dialog(tab="General"):
+        d, outer = dialog("Settings")
+        tabs = ttk.Notebook(outer)
+        tabs.pack(fill="both", expand=True)
+        pages = {}
+        for name in ("General", "Help", "About"):
+            pages[name] = ttk.Frame(tabs, padding=(0, int(18 * k), 0, 0))
+            tabs.add(pages[name], text=name)
+        general_page(d, pages["General"])
+        help_page(d, pages["Help"])
+        about_page(d, pages["About"])
+        tabs.select(pages[tab])
+        run_dialog(d)
+
+    def general_page(d, f):
         st = engine.settings
+        start = tk.BooleanVar(value=st["check_on_start"])
         game, dll, plug, scr, loader = (tk.StringVar(value=st[x]) for x in (
             "game", "dlls", "plugins", "scripts", "loader"))
-        start = tk.BooleanVar(value=st["check_on_start"])
         ttk.Label(f, text="Root folder (your launcher's main folder)").pack(anchor="w")
         row = ttk.Frame(f)
         row.pack(fill="x", pady=(2, 12))
@@ -3537,10 +3771,124 @@ def run_gui(engine):
                     APP, "Look for mods you already have in this folder?", parent=root):
                 scan()
         ok_cancel(d, f, "Save", ok)
-        run_dialog(d)
 
-    def about_dialog():
-        d, f = dialog("About")
+    def help_page(d, f):
+        wide = int(560 * k)
+
+        def box(height):
+            t = tk.Text(f, height=height, bg=FIELD, fg=TEXT, font=font, wrap="word", relief="flat", bd=0,
+                        padx=px(10), pady=px(8), insertbackground=TEXT, selectbackground=SEL, undo=True,
+                        highlightthickness=1, highlightbackground=LINE, highlightcolor=ACCENT)
+            t.bind("<Tab>", lambda e: (e.widget.tk_focusNext().focus_set(), "break")[1])
+            t.pack(fill="x", pady=(4, 0))
+            return t
+        ttk.Label(f, text="Report a bug", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=wide,
+                  text="Opens a filled-in report on GitHub in your browser. You can read and change it there, and "
+                       "nothing is sent until you submit it. You need a free GitHub account.").pack(
+            anchor="w", pady=(2, 10))
+        ttk.Label(f, text="What happened?").pack(anchor="w")
+        what = box(4)
+        ttk.Label(f, text="Is it about one mod?").pack(anchor="w", pady=(10, 0))
+        nothing, names = "No, or not sure", sorted(engine.mods)
+        about = ttk.Combobox(f, values=[nothing, *names], state="readonly", font=font)
+        about.set(nothing)
+        about.pack(fill="x", pady=(4, 0))
+        ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=wide,
+                  text="The report includes the app's log and your mod list. Your token, user name, folder locations "
+                       "and the names of private mods are removed.").pack(anchor="w", pady=(10, 0))
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(10, 0))
+        send = ttk.Button(row, text="Report on GitHub", style="Main.TButton")
+        send.pack(side="left")
+        look = ttk.Button(row, text="View or save the log")
+        look.pack(side="left", padx=8)
+        info = tk.StringVar(value="\n")
+        ttk.Label(f, textvariable=info, justify="left", wraplength=wide).pack(anchor="w", pady=(8, 0))
+
+        def with_report(then):
+            """Build the report off the UI thread, then use it if the window is still open."""
+            if busy["n"]:
+                info.set("Wait until the app has finished what it's doing, then try again.\n")
+                return
+            for b in (send, look):
+                b.state(["disabled"])
+            info.set("Preparing the log...\n")
+
+            def done(report):
+                if d.winfo_exists():
+                    for b in (send, look):
+                        b.state(["!disabled"])
+                    info.set("\n")
+                    root.after(10, lambda: d.winfo_exists() and then(report))    # after(), so results keep arriving
+            background(lambda: make_report(engine), done)
+
+        def report_bug(report):
+            repo = about.get() if about.get() in engine.mods else ""
+            url, whole = bug_url(engine, report, what.get("1.0", "end"), repo)
+            if whole:
+                info.set("Your browser is opening the report. Check it over, then submit it.\n")
+            else:
+                try:
+                    path = save_report(engine, report["text"])
+                    info.set(f"The log was too long to fit. The full one is saved as {path.name} in "
+                             f"{path.parent.name}. Drag it into the report before you submit it.")
+                except AppError as e:
+                    info.set(str(e))
+            open_long_url(engine, url)
+        send.configure(command=lambda: with_report(report_bug))
+        look.configure(command=lambda: with_report(lambda report: log_dialog(d, report["text"])))
+
+        tk.Frame(f, bg=LINE, height=1).pack(fill="x", pady=(px(10), px(16)))
+        ttk.Label(f, text="Request a feature", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(f, text="What would you like the app to do?").pack(anchor="w", pady=(6, 0))
+        idea = box(3)
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(10, 0))
+        ttk.Button(row, text="Request on GitHub", command=lambda: open_long_url(
+            engine, feature_url(engine, idea.get("1.0", "end")))).pack(side="left")
+        ttk.Button(row, text="Close", command=d.destroy).pack(side="right")
+
+    def log_dialog(parent, text):
+        d, f = dialog("Log")
+        d.transient(parent)
+        ttk.Label(f, style="Muted.TLabel", text="This is exactly what a report can include.").pack(anchor="w")
+        holder = ttk.Frame(f)
+        holder.pack(fill="both", expand=True, pady=(8, 0))
+        t = tk.Text(holder, width=100, height=26, bg=FIELD, fg=TEXT, font=(code_family, 9), wrap="word",
+                    relief="flat", bd=0, padx=px(10), pady=px(8), selectbackground=SEL, highlightthickness=0)
+        bar = ttk.Scrollbar(holder, orient="vertical", command=t.yview)
+        t.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        t.pack(side="left", fill="both", expand=True)
+        t.insert("1.0", text)
+        t.configure(state="disabled")
+        info = tk.StringVar()
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(12, 0))
+
+        def save():
+            try:
+                path = save_report(engine, text)
+            except AppError as e:
+                info.set(str(e))
+                return
+            info.set(f"Saved in {path.parent.name}")
+            open_path(path.parent)
+
+        def copy():
+            root.clipboard_clear()
+            root.clipboard_append(text)
+            info.set("Copied")
+        ttk.Button(row, text="Save to a file", style="Main.TButton", command=save).pack(side="left")
+        ttk.Button(row, text="Copy", command=copy).pack(side="left", padx=8)
+        ttk.Label(row, textvariable=info, style="Muted.TLabel").pack(side="left")
+        ttk.Button(row, text="Close", command=d.destroy).pack(side="right")
+        run_dialog(d)
+        if parent.winfo_exists():
+            parent.grab_set()
+
+    def about_page(d, f):
         head = ttk.Frame(f)
         head.pack(fill="x")
         ttk.Label(head, image=icons[0]).pack(side="left", padx=(0, int(14 * k)))
@@ -3556,7 +3904,7 @@ def run_gui(engine):
                   text=f"Made by {HOME_REPO.split('/')[0]}. Not affiliated with Rockstar Games.").pack(
             anchor="w", pady=(8, 0))
         info = tk.StringVar()
-        ttk.Label(f, textvariable=info, justify="left", wraplength=int(460 * k)).pack(anchor="w", pady=(18, 0))
+        ttk.Label(f, textvariable=info, justify="left", wraplength=int(520 * k)).pack(anchor="w", pady=(14, 0))
         row = ttk.Frame(f)
         row.pack(fill="x", pady=(10, 0))
         go = ttk.Button(row)
@@ -3611,6 +3959,7 @@ def run_gui(engine):
                 try:
                     install_app_update(new, progress)
                 except AppError as e:
+                    LOG.error("Updating the app: %s", e)
                     return str(e)
 
             def done(problem):
@@ -3630,7 +3979,6 @@ def run_gui(engine):
             root.destroy()
             pool.shutdown(wait=False, cancel_futures=True)
         offer()
-        run_dialog(d)
 
     tree.bind("<<TreeviewSelect>>", lambda e: (show_notes(), refresh_buttons()))
     tree.bind("<Double-1>", lambda e: selected() and open_outside("https://github.com/" + selected()))
@@ -3643,6 +3991,7 @@ def run_gui(engine):
     root.protocol("WM_DELETE_WINDOW", close)
     root.bind("<FocusIn>", look_again)
 
+    start_log(engine)
     for leftover in engine.data.glob("work-*"):
         shutil.rmtree(leftover, ignore_errors=True)
     if not WINDOWS and (target := menu_target()) and not os.path.exists(target):

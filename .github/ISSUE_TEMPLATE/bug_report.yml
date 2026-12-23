@@ -6,6 +6,7 @@ body:
     attributes:
       value: |
         This is for problems with the mod manager itself. If a mod installs fine but breaks in the game, tell the mod's author instead.
+        The app can fill this in for you: open **Settings > Help**.
         **Never paste your GitHub token here.**
   - type: textarea
     id: what
@@ -14,23 +15,19 @@ body:
       description: Say what you did, what you expected and what happened instead. Paste any error message word for word.
     validations:
       required: true
-  - type: dropdown
+  - type: input
     id: system
     attributes:
       label: Your system
-      options:
-        - Windows 11
-        - Windows 10
-        - Linux, AppImage
-        - Linux, .tar.gz
-        - Running from source
+      description: Windows or Linux, which version, and which download you use.
+      placeholder: Windows 11, .exe
     validations:
       required: true
   - type: input
     id: version
     attributes:
       label: App version
-      description: It's in the About window.
+      description: It's at the top of the app's window.
       placeholder: 0.10.0
     validations:
       required: true
@@ -46,6 +43,12 @@ body:
       label: Link to the mod
       description: If the problem is with one mod, paste its GitHub link.
       placeholder: https://github.com/owner/mod
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Get it from **Settings > Help > View or save the log**. Private details are already removed. You can also drag the saved file into the next box.
+      render: text
   - type: textarea
     id: more
     attributes:
