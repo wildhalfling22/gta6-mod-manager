@@ -8,6 +8,7 @@ dist/
 # Built programs: attach these to a GitHub release instead
 *.exe
 *.tar.gz
+*.AppImage
 
 # Portable data folder: holds your mod list and saved token
 GTA6ModManager-data/

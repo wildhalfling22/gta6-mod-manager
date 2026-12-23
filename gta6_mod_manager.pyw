@@ -52,8 +52,14 @@ if WINDOWS:
 else:
     DATA = Path.home() / ".local/share/gta6-mod-updater"
 
+# The file people open. Inside an AppImage that's the .AppImage, not the program unpacked from it.
+PROGRAM = Path(sys.executable if FROZEN else __file__).resolve()
+if FROZEN and os.environ.get("APPIMAGE") and os.environ.get("APPDIR") \
+        and Path(os.environ["APPDIR"]).resolve() in PROGRAM.parents:
+    PROGRAM = Path(os.environ["APPIMAGE"]).resolve()
+
 # To carry everything on a USB stick, make this folder next to the program.
-if (_beside := Path(sys.executable if FROZEN else __file__).resolve().parent / "GTA6ModManager-data").is_dir():
+if (_beside := PROGRAM.parent / "GTA6ModManager-data").is_dir():
     DATA = _beside
 
 if FROZEN and not WINDOWS:
@@ -67,19 +73,24 @@ if FROZEN and not WINDOWS:
         os.environ.setdefault("FONTCONFIG_FILE", "/etc/fonts/fonts.conf")
 
 
-def open_outside(target):
-    """Open a web page or folder with the system's own program."""
-    if WINDOWS:
-        os.startfile(target)
-        return
+def outside_env():
+    """The environment for starting the system's own programs, without our libraries in it."""
     env = dict(os.environ)
     if FROZEN:
         before = env.pop("LD_LIBRARY_PATH_ORIG", "")
         env.pop("LD_LIBRARY_PATH", None)
         if before:
             env["LD_LIBRARY_PATH"] = before
+    return env
+
+
+def open_outside(target):
+    """Open a web page or folder with the system's own program."""
+    if WINDOWS:
+        os.startfile(target)
+        return
     try:
-        subprocess.Popen(["xdg-open", str(target)], env=env, start_new_session=True,
+        subprocess.Popen(["xdg-open", str(target)], env=outside_env(), start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
         webbrowser.open(str(target) if "://" in str(target) else Path(target).as_uri())
@@ -1943,6 +1954,63 @@ def icon_png(n):
     return png(n, n, pixel)
 
 
+# ------------------------------------------------------- Linux desktop ----
+
+def folder_commands(title, start, window):
+    """The desktop's own folder pickers that are installed, best match first."""
+    start = os.path.join(start or str(Path.home()), "")
+    commands = [["kdialog", "--title", title, "--attach", str(window), "--getexistingdirectory", start],
+                ["zenity", "--file-selection", "--directory", "--title", title, "--filename", start]]
+    if "KDE" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":"):
+        commands.reverse()
+    return [c for c in commands if shutil.which(c[0])]
+
+
+def menu_files():
+    share = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    return (share / "applications/gta6-mod-manager.desktop",
+            share / "icons/hicolor/128x128/apps/gta6-mod-manager.png")
+
+
+def menu_target():
+    """The program the app menu entry opens, or None without an entry."""
+    try:
+        m = re.search(r"^X-GTA6ModManager-Path=(.*)$", menu_files()[0].read_text("utf-8"), re.M)
+    except (OSError, ValueError):
+        return None
+    return m and m[1]
+
+
+def add_to_menu():
+    def quote(arg):
+        # Quoted once for the command line, then once more for the .desktop file.
+        arg = re.sub(r'(["`$\\])', r"\\\1", str(arg)).replace("%", "%%")
+        return '"' + arg.replace("\\", "\\\\") + '"'
+    command = [PROGRAM] if FROZEN else [sys.executable, PROGRAM]
+    entry, icon = menu_files()
+    if "\n" in str(PROGRAM):
+        raise AppError("The app is in a folder whose name can't be used in the app menu.")
+    try:
+        for path in (entry, icon):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        icon.write_bytes(icon_png(128))
+        entry.write_text("[Desktop Entry]\nType=Application\n"
+                         f"Name={APP}\nComment=Install and update GTA 6 mods from GitHub\n"
+                         f"Exec={' '.join(map(quote, command))}\nIcon={icon.stem}\nTerminal=false\n"
+                         "Categories=Game;\nStartupWMClass=Gta6-mod-manager\n"
+                         f"X-GTA6ModManager-Path={PROGRAM}\n", "utf-8")
+    except OSError as e:
+        raise AppError(f"Couldn't add it to the app menu: {e}") from None
+
+
+def remove_from_menu():
+    try:
+        for path in menu_files():
+            path.unlink(missing_ok=True)
+    except OSError as e:
+        raise AppError(f"Couldn't remove it from the app menu: {e}") from None
+
+
 # --------------------------------------------------------------- window ----
 
 def nice_date(text):
@@ -2006,6 +2074,36 @@ def run_gui(engine):
                     ctypes.c_void_p(int(win.wm_frame(), 16)), 20, ctypes.byref(on), 4)
             except (AttributeError, OSError, ValueError):
                 pass
+
+    def pick_folder(parent, title, start=None):
+        """Ask for a folder with the desktop's own picker, or Tk's where there isn't one."""
+        for command in [] if WINDOWS else folder_commands(title, start, parent.winfo_id()):
+            try:
+                proc = subprocess.Popen(command, env=outside_env(), stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError:
+                continue
+            before = root.grab_current()
+            shield = tk.Frame(parent)       # takes the clicks, so only the picker can be used
+            shield.place(x=0, y=0, width=1, height=1)
+            try:
+                shield.grab_set()
+                while proc.poll() is None:
+                    root.update()
+                    time.sleep(.02)
+                shield.destroy()
+                if before:
+                    before.grab_set()
+            except tk.TclError:     # the window was closed meanwhile
+                proc.kill()
+                proc.communicate()
+                return ""
+            picked = os.fsdecode(proc.communicate()[0]).rstrip("\n")
+            if proc.returncode == 0 and os.path.isdir(picked):
+                return picked
+            if proc.returncode == 1:        # cancelled
+                return ""
+        return filedialog.askdirectory(parent=parent, title=title, initialdir=start or None, mustexist=True)
 
     s = ttk.Style(root)
     s.theme_use("clam")
@@ -2416,7 +2514,7 @@ def run_gui(engine):
         background(lambda: engine.scan(lambda t: events.put(("say", t))), done)
 
     def add_place(parent=None):
-        p = filedialog.askdirectory(parent=parent or root, title="Folder that has your mods in it")
+        p = pick_folder(parent or root, "Folder that has your mods in it")
         if not p:
             return False
         p = os.path.normpath(p)
@@ -2849,7 +2947,7 @@ def run_gui(engine):
                 messagebox.showinfo(APP, "Select one or more files or folders in the list first.", parent=d)
                 return
             if target == "other":
-                p = filedialog.askdirectory(parent=d, initialdir=expand(engine.settings["game"]))
+                p = pick_folder(d, "Folder for these files", str(expand(engine.settings["game"])))
                 if not p:
                     return
                 target = "path:" + os.path.normpath(p)
@@ -2929,7 +3027,7 @@ def run_gui(engine):
 
     def pick_root(parent):
         """Ask for the launcher's folder, catching the usual wrong picks. None if cancelled."""
-        p = filedialog.askdirectory(parent=parent, title="Choose your launcher's main folder", mustexist=True)
+        p = pick_folder(parent, "Choose your launcher's main folder")
         if not p:
             return None
         p = Path(os.path.normpath(p))
@@ -3092,7 +3190,7 @@ def run_gui(engine):
         ttk.Entry(row, textvariable=game, width=58, font=font).pack(side="left", fill="x", expand=True, ipady=3)
 
         def browse():
-            if p := filedialog.askdirectory(parent=d, initialdir=game.get() or None):
+            if p := pick_folder(d, "Choose your launcher's main folder", game.get()):
                 game.set(os.path.normpath(p))
                 use_style(detect_style(p))
         ttk.Button(row, text="Browse", command=browse).pack(side="left", padx=(8, 0))
@@ -3135,6 +3233,26 @@ def run_gui(engine):
         ttk.Label(row, textvariable=about, style="Muted.TLabel").pack(side="left")
         tell()
 
+        if not WINDOWS:
+            row = ttk.Frame(f)
+            row.pack(fill="x", pady=(8, 0))
+            menu_text, menu_info = tk.StringVar(), tk.StringVar()
+
+            def tell_menu():
+                here = menu_target() == str(PROGRAM)
+                menu_text.set("Remove from app menu" if here else "Add to app menu")
+                menu_info.set("In your app menu" if here else "Lets you open and pin it like other apps")
+
+            def change_menu():
+                try:
+                    (remove_from_menu if menu_target() == str(PROGRAM) else add_to_menu)()
+                except AppError as e:
+                    messagebox.showerror(APP, str(e), parent=d)
+                tell_menu()
+            ttk.Button(row, textvariable=menu_text, command=change_menu).pack(side="left", padx=(0, 10))
+            ttk.Label(row, textvariable=menu_info, style="Muted.TLabel").pack(side="left")
+            tell_menu()
+
         def ok():
             if game.get() and not expand(game.get()).is_dir():
                 messagebox.showerror(APP, "That folder doesn't exist.", parent=d)
@@ -3163,6 +3281,11 @@ def run_gui(engine):
 
     for leftover in engine.data.glob("work-*"):
         shutil.rmtree(leftover, ignore_errors=True)
+    if not WINDOWS and (target := menu_target()) and not os.path.exists(target):
+        try:
+            add_to_menu()       # the app was moved or renamed, so point the entry at it again
+        except AppError:
+            pass
     refresh()
     dark_title(root)
     root.deiconify()

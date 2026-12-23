@@ -13,11 +13,22 @@ Current version: 0.10.0
 
 The app only copies files. It never runs anything it downloads.
 
+## Download
+
+Get the latest version from the [Releases page](../../releases).
+
+- **Windows:** `GTA6ModManager.exe`. Put it anywhere and double-click it.
+- **Linux:** `GTA6ModManager-x86_64.AppImage`. Make it executable and open it. **Settings > Add to app menu** adds it to your app launcher. If your system can't open AppImages, extract `GTA6ModManager-linux.tar.gz` and run `GTA6ModManager` inside it.
+
+Both Linux downloads are for 64-bit Intel and AMD PCs.
+
 ## Run from source
 
 You need Python 3.9 or newer with Tk. There is nothing else to install.
 
     python gta6_mod_manager.pyw
+
+To build the Linux downloads, run `./build_linux.sh`. It needs PyInstaller and appimagetool.
 
 On first start, pick your launcher's main folder.
 
