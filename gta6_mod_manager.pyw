@@ -2,7 +2,7 @@
 """GTA 6 Mod Manager - finds, installs and updates mods hosted on GitHub.
 
 Runs on Windows and Linux. From source it needs Python 3.9+ with Tk and nothing else.
-It never runs anything it downloads. It only copies files.
+It never runs anything it downloads, apart from its own updates. It only copies files.
 
 Optional: add a GitHub token (in Settings, or as GITHUB_TOKEN) to raise the limit
 from 60 checks an hour to 5,000.
@@ -14,6 +14,7 @@ import html
 import io
 import json
 import os
+import platform
 import queue
 import re
 import shutil
@@ -36,6 +37,7 @@ from pathlib import Path, PurePosixPath
 
 APP = "GTA 6 Mod Manager"
 VERSION = "0.10.0"
+HOME_REPO = "wildhalfling22/gta6-mod-manager"     # where the app's own releases are
 API = "https://api.github.com"
 WINDOWS = os.name == "nt"
 MAX_UNPACKED = 20 * 1024 ** 3
@@ -54,8 +56,9 @@ else:
 
 # The file people open. Inside an AppImage that's the .AppImage, not the program unpacked from it.
 PROGRAM = Path(sys.executable if FROZEN else __file__).resolve()
-if FROZEN and os.environ.get("APPIMAGE") and os.environ.get("APPDIR") \
-        and Path(os.environ["APPDIR"]).resolve() in PROGRAM.parents:
+IN_APPIMAGE = bool(FROZEN and os.environ.get("APPIMAGE") and os.environ.get("APPDIR")
+                   and Path(os.environ["APPDIR"]).resolve() in PROGRAM.parents)
+if IN_APPIMAGE:
     PROGRAM = Path(os.environ["APPIMAGE"]).resolve()
 
 # To carry everything on a USB stick, make this folder next to the program.
@@ -329,6 +332,96 @@ def download(asset, folder, progress=lambda done, total: None):
     if digest.startswith("sha256:") and digest[7:].lower() != sha.hexdigest():
         raise AppError("The download doesn't match GitHub's checksum, so it wasn't installed.")
     return dest
+
+
+# ---------------------------------------------------- updating this app ----
+
+UPDATE_DIR = ".gta6-mod-manager-update-"
+
+
+def app_package():
+    """The release file that replaces this copy of the app, or None when run from source."""
+    if not FROZEN or platform.machine().lower() not in ("x86_64", "amd64"):
+        return None
+    if WINDOWS:
+        return "GTA6ModManager.exe"
+    return "GTA6ModManager-x86_64.AppImage" if IN_APPIMAGE else "GTA6ModManager-linux.tar.gz"
+
+
+def version_key(text):
+    """"v0.10.0" as (0, 10), so versions compare as numbers. Empty if it isn't a plain version."""
+    m = re.fullmatch(r"v?(\d+(?:\.\d+)*)", text.strip())
+    parts = [int(x) for x in m[1].split(".")] if m else []
+    while parts and not parts[-1]:
+        parts.pop()
+    return tuple(parts)
+
+
+def find_app_update():
+    """The newest release of this app if it's newer than this copy, else None."""
+    newer = [r for r in fetch_releases(HOME_REPO) if not r["pre"] and version_key(r["id"]) > version_key(VERSION)]
+    return max(newer, key=lambda r: version_key(r["id"]), default=None)
+
+
+def install_app_update(release, progress=lambda done, total: None):
+    """Download a release and put it in place of this copy. The app has to restart afterwards."""
+    asset = next((a for a in release["assets"] if a["name"] == app_package()), None)
+    if not asset or not (asset["digest"] or "").startswith("sha256:"):
+        raise AppError("This release has no download that can be installed automatically. Get it from GitHub.")
+    folder = PROGRAM.parent
+    try:
+        box = Path(tempfile.mkdtemp(prefix=UPDATE_DIR, dir=folder))
+    except OSError:
+        raise AppError(f"The app can't change files in {folder}. Move it to a folder of your own, "
+                       "or download the new version from GitHub.") from None
+    moved = []      # (where it was, where it is now)
+    try:
+        got = download(asset, box, progress)        # also compares it with GitHub's checksum
+        swaps = [(got, PROGRAM)]
+        if asset["name"].endswith(".tar.gz"):
+            with tarfile.open(got) as t:
+                t.extractall(box / "new", filter="data")
+            new = box / "new" / "GTA6ModManager"
+            swaps = [(new / "_internal", folder / "_internal"), (new / "GTA6ModManager", PROGRAM)]
+        if not all(new.exists() for new, _ in swaps):
+            raise AppError("The download isn't complete, so nothing was changed.")
+        if not WINDOWS:
+            swaps[-1][0].chmod(0o755)
+        # A running program can't be overwritten, but it can be moved aside.
+        for i, (new, target) in enumerate(swaps):
+            if target.exists():
+                os.replace(target, box / f"old-{i}")
+                moved.append((target, box / f"old-{i}"))
+            os.replace(new, target)
+    except BaseException as e:
+        for n, (target, old) in enumerate(reversed(moved)):
+            try:
+                if target.exists():
+                    os.replace(target, box / f"failed-{n}")
+                os.replace(old, target)
+            except OSError:
+                pass
+        if all(target.exists() for target, _ in moved):
+            shutil.rmtree(box, ignore_errors=True)
+        if isinstance(e, (OSError, tarfile.TarError)):
+            raise AppError(f"The update couldn't be installed, so this version was kept: {e}") from None
+        raise
+
+
+def restart_app():
+    env = outside_env()
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"      # start fresh, not as a helper of this process
+    for name in ("TCL_LIBRARY", "TK_LIBRARY", "APPDIR", "APPIMAGE"):
+        env.pop(name, None)
+    subprocess.Popen([str(PROGRAM)], env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def clear_old_updates():
+    """Delete what the last update moved aside. It was still running back then."""
+    if FROZEN:
+        for box in PROGRAM.parent.glob(UPDATE_DIR + "*"):
+            shutil.rmtree(box, ignore_errors=True)
 
 
 # ------------------------------------------------------------- archives ----
@@ -755,7 +848,9 @@ class Engine:
                          "extra": [],
                          "check_on_start": True}
         self.mods = {}
-        self.cache = {"files": {}, "zips": {}, "search": {}}
+        self._load_cache()
+        self.spotting = threading.Lock()
+        self.spotted = {}       # what was already compared without finding a version
         if self.file.exists():
             try:
                 saved = json.loads(self.file.read_text("utf-8"))
@@ -832,9 +927,11 @@ class Engine:
         return repo
 
     def check(self, repo):
-        mod = self.mods[repo]
+        """Look for a newer version. Returns a message if the files on disk turned out to be another one."""
+        mod, releases = self.mods[repo], []
         try:
-            latest, error = fetch_latest(repo, mod["prerelease"]), None
+            releases = fetch_releases(repo)
+            latest, error = fetch_latest(repo, mod["prerelease"], releases), None
         except AppError as e:
             latest, error = mod["latest"], str(e)
         except (KeyError, TypeError, IndexError):
@@ -842,6 +939,114 @@ class Engine:
         with self.lock:
             mod["latest"], mod["error"] = latest, error
             self.save()
+        return None if error else self.spot(repo, releases)
+
+    # noticing mods the user updated by hand
+    def touched(self, repo):
+        """Has a file of this mod been replaced since it was last looked at? Reads no contents."""
+        inst = self.mods[repo]["installed"]
+        for f in inst["files"] if inst else []:
+            path = actual(f["path"])
+            old = self.cache["files"].get(norm(path))
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            if old and switchable(f) and old["stamp"] != [st.st_size, st.st_mtime_ns]:
+                return True
+        return False
+
+    def awaited(self, repo):
+        """Did the user download this mod here to install it themselves, without us finding it since?"""
+        inst = self.mods[repo]["installed"]
+        return bool(inst and inst.get("download") and not inst["files"])
+
+    def spot(self, repo, releases=None):
+        """Compare the files on disk with the mod's releases, and note the version found.
+        Returns a message if that changed anything. Never touches the files."""
+        mod = self.mods.get(repo)
+        inst = mod and mod["installed"]
+        if not inst or not mod["latest"]:
+            return None
+        releases = releases or [mod["latest"]]
+        with self.spotting:
+            ctx = self._scan_begin()
+            try:
+                return (self._spot_changed if inst["files"] else self._spot_new)(repo, mod, inst, releases, ctx)
+            except (AppError, OSError):
+                return None     # offline, or a file is in use: the next check tries again
+            finally:
+                shutil.rmtree(ctx["dir"], ignore_errors=True)
+                self._save_cache()
+
+    def _spot_changed(self, repo, mod, inst, releases, ctx):
+        changed = {}
+        for f in inst["files"]:
+            path = actual(f["path"])
+            if switchable(f) and path.is_file() and (now := self.look(path))["sha"] != f["sha"]:
+                changed[Path(f["path"])] = now["sha"]
+        key = [sorted((str(p), sha) for p, sha in changed.items()), [r["id"] for r in releases]]
+        tried = self.spotted.get(repo) == key
+        hit = self._match(list(changed), releases, ctx, repo) if changed and not tried else None
+        if hit and hit["wrong"]:
+            hit = None      # only some files are from that version
+        with self.lock:
+            if mod["installed"] is not inst:
+                return None     # installed or removed meanwhile
+            if not hit:
+                if changed:
+                    self.spotted[repo] = key
+                if bool(changed) != bool(inst.get("changed")):
+                    inst["changed"] = bool(changed)
+                    self.save()
+                return None
+            files = {norm(f["path"]): dict(f) for f in inst["files"]}
+            for path, sha in changed.items():
+                files[norm(path)]["sha"] = sha
+            for f in hit["files"]:
+                old = files.setdefault(norm(f["path"]), f)
+                old["sha"] = f["sha"] or old["sha"]
+            rel = hit["rel"]
+            new = dict(inst, id=rel["id"], label=rel["label"], date=rel["date"], changed=False,
+                       asset_id=hit["asset"]["id"] if rel["assets"] else None, files=list(files.values()))
+            mod["installed"] = new
+            if mod["skip"] == rel["id"]:
+                mod["skip"] = None
+            if (mod.get("fetched") or {}).get("id") == rel["id"]:
+                mod["fetched"] = None
+            self.save()
+            return f"Found {rel['label']} of {repo}, which you installed yourself."
+
+    def _spot_new(self, repo, mod, inst, releases, ctx):
+        """The mod is marked as installed, but we don't know its files yet."""
+        rows = self.find_local()
+        key = [sorted((str(f), self.look(actual(f))["sha"]) for r in rows for f in r["files"]),
+               [r["id"] for r in releases]]
+        if self.spotted.get(repo) == key:
+            return None
+        found = []
+        for row in rows:
+            if hit := self._match(row["files"], releases, ctx):
+                self._assign(row, repo, {"latest": mod["latest"]}, hit)
+                row["group"] = 0
+                found.append(row)
+        if not found:
+            self.spotted[repo] = key
+            return None
+        with self.lock:
+            if mod["installed"] is not inst or repo not in self.mods:
+                return None
+            skip = mod["skip"]
+            self.adopt(found)
+            mod["skip"] = skip if skip != mod["installed"]["id"] else None
+            self.save()
+            return f"Found {mod['installed']['label']} of {repo}, which you installed yourself."
+
+    def unskip(self, repo):
+        with self.lock:
+            self.mods[repo]["skip"] = None
+            self.save()
+            return f"{self.mods[repo]['latest']['label']} of {repo} is offered again."
 
     def status(self, repo):
         """(code, text) shown in the table."""
@@ -856,20 +1061,26 @@ class Engine:
         tail = "" if m["enabled"] else " (disabled)"
         got = m.get("fetched")
         if got and got["id"] == latest["id"] and inst["id"] != latest["id"]:
-            return "got", "Downloaded, install it yourself"
+            return "got", "Downloaded, not installed"
         if inst["id"] == "?" and m["skip"] != latest["id"]:
             return "unsure", "Version unknown" + tail
         if inst["id"] != latest["id"]:
             if m["skip"] == latest["id"]:
-                return "ok", "Skipping " + latest["label"] + tail
+                return "skipped", "Skipped " + latest["label"] + tail
+            if inst.get("changed"):
+                return "unsure", "Files changed, version unknown" + tail
             if latest["date"] >= inst["date"]:
                 return "update", "Update available" + tail
         elif inst.get("asset_id") and latest["assets"] \
                 and inst["asset_id"] not in [a["id"] for a in latest["assets"]]:
             return "update", "Re-uploaded by author" + tail
+        if self.awaited(repo):
+            return "got", "Downloaded, not installed"
         if not m["enabled"]:
             return "off", "Disabled"
-        return "ok", "Up to date" if inst["files"] or not inst.get("download") else "Downloaded"
+        if inst.get("changed"):
+            return "ok", "Up to date, files edited"
+        return "ok", "Up to date"
 
     def owner_of(self, path, but=None):
         n = norm(path)
@@ -1174,8 +1385,7 @@ class Engine:
         game = where["game"]
         rows, seen = [], set()
         done = {norm(game)}     # places already searched
-        self.present = set()
-        self.report = {"places": [], "tracked": 0, "disabled": 0}
+        present, report = set(), {"places": [], "tracked": 0, "disabled": 0}
 
         def walk(root):
             """Files under root. Linked folders are followed unless that would repeat something."""
@@ -1211,7 +1421,7 @@ class Engine:
             files = [f for f in files if norm(f) not in seen]
             seen.update(norm(f) for f in files)
             free = [f for f in files if not self.owner_of(f)]
-            self.report["tracked"] += len(files) - len(free)
+            report["tracked"] += len(files) - len(free)
             if free:
                 rows.append({"name": name, "files": free, "repo": "", "match": None, "options": [],
                              "folder": self.short(free[0].parent), "note": "Not found on GitHub"})
@@ -1221,12 +1431,12 @@ class Engine:
             count, groups = 0, {}
             for p in walk(root):
                 ext = p.suffix.lower()
-                self.present.add(p.name.lower())
+                present.add(p.name.lower())
                 above = [x.lower() for x in p.relative_to(root).parts[:-1]]
                 if ext not in PLUGIN_EXT | SCAN_SCRIPT_EXT | {".dll"} or norm(p) in seen:
                     continue
                 if "disabled" in above:
-                    self.report["disabled"] += 1
+                    report["disabled"] += 1
                     seen.add(norm(p))
                 elif ext in PLUGIN_EXT or (
                         ext == ".dll" and (not whole_game or p.name.lower() in LOADER_FILES)):
@@ -1254,13 +1464,14 @@ class Engine:
         for place in places:
             if norm(place) not in done:
                 done.add(norm(place))
-                self.report["places"].append(
+                report["places"].append(
                     (str(place), gather(place) if place.is_dir() else None))
-        self.report["places"].append((str(game) + " (everything else)", gather(game, True)))
+        report["places"].append((str(game) + " (everything else)", gather(game, True)))
         for p in {*game.glob("*"), *where["loader"].glob("*")}:
             # The game ships DLLs with these names too, so only list ones that link to a repo.
             if p.is_file() and p.suffix.lower() == ".dll" and p.stem.lower() in PROXY_DLLS and self.look(p)["links"]:
                 take(p.name, [p])
+        self.present, self.report = present, report
         return rows
 
     def short(self, path):
@@ -1518,12 +1729,13 @@ class Engine:
                 return True
         return False
 
-    def _match(self, mains, releases, ctx):
+    def _match(self, mains, releases, ctx, repo=None):
+        """The release these files came from. repo: the mod they already belong to, if any."""
         seen = {f: self.look(actual(f)) for f in mains}
         for rel in releases:                # cheap: GitHub's own fingerprints
             for a in rel["assets"]:
                 if len(mains) == 1 and a["digest"] == "sha256:" + seen[mains[0]]["sha"]:
-                    return {"rel": rel, "asset": a, "files": []}
+                    return {"rel": rel, "asset": a, "files": [], "wrong": 0}
         ids = {f: x["id"] for f, x in seen.items()}
         names = {f.name.lower() for f in mains}
         best, useful, misses = None, set(), 0
@@ -1542,9 +1754,9 @@ class Engine:
                 if any(p.rsplit("/", 1)[-1].lower() in names for p in stage):
                     useful.add(asset_pattern(a["name"]))
                     named = True
-                hit = self._compare(mains, ids, stage)
+                hit = self._compare(ids, stage, repo)
                 if hit and (best is None or hit[0] < best[0]):
-                    best = (hit[0], {"rel": rel, "asset": a, "files": hit[1]})
+                    best = (hit[0], {"rel": rel, "asset": a, "files": hit[1], "wrong": hit[0]})
                     if not hit[0]:
                         return best[1]
             misses = 0 if named or best else misses + 1
@@ -1599,7 +1811,7 @@ class Engine:
         finally:
             shutil.rmtree(box, ignore_errors=True)
 
-    def _compare(self, mains, ids, stage):
+    def _compare(self, ids, stage, repo=None):
         """(number of differing files, file entries) if this release holds a main file."""
         by_id = {tuple(v): PurePosixPath(p) for p, v in stage.items()}
         if not any(tuple(v) in by_id for v in ids.values()):
@@ -1616,7 +1828,7 @@ class Engine:
                 except ValueError:
                     continue
                 now = actual(here)
-                if DOC_RE.match(p.name) or not now.is_file() or self.owner_of(here):
+                if DOC_RE.match(p.name) or not now.is_file() or self.owner_of(here, but=repo):
                     continue
                 mine = self.look(now)
                 same = mine["id"] == list(shipped)
@@ -2030,7 +2242,7 @@ def run_gui(engine):
     BG, PANEL, FIELD, LINE, SEL = "#0f1118", "#171a24", "#20242f", "#2d3240", "#272c3b"
     TEXT, MUTED, DIM, ACCENT = "#e9ebf3", "#949bb0", "#5b6175", "#ff6aa6"
     COLORS = {"update": "#ffb454", "unsure": "#ffb454", "ok": "#5fd39a", "error": "#ff7676", "new": "#b79cff",
-              "off": DIM, "unknown": DIM, "got": "#6db3ff"}
+              "off": DIM, "unknown": DIM, "skipped": DIM, "got": "#6db3ff"}
 
     if WINDOWS:
         try:
@@ -2213,6 +2425,7 @@ def run_gui(engine):
 
     events, pool = queue.Queue(), ThreadPoolExecutor(4)
     busy = {"n": 0}
+    app_update = [None]     # a newer release of this app
 
     def background(fn, done=None, single=False):
         """Run fn off the UI thread, then done(result) on it."""
@@ -2233,6 +2446,14 @@ def run_gui(engine):
                 ev = events.get_nowait()
                 if ev[0] == "say":
                     say(ev[1])
+                elif ev[0] == "spotted":
+                    if ev[1]:
+                        say(ev[1])
+                    refresh()
+                elif ev[0] == "app":
+                    app_update[0] = ev[1]
+                    app_btn.configure(text=f"Update app to {ev[1]['label']}")
+                    app_btn.pack(side="right")
                 elif ev[0] == "progress":
                     show_progress(ev[1] / ev[2] if ev[2] else 0)
                 else:
@@ -2260,9 +2481,11 @@ def run_gui(engine):
     ttk.Label(top, image=icons[1]).pack(side="left", padx=(0, int(10 * k)))
     ttk.Label(top, text=APP, style="Title.TLabel").pack(side="left")
     ttk.Label(top, text=VERSION, style="Muted.TLabel").pack(side="left", padx=int(10 * k), pady=(int(4 * k), 0))
-    ttk.Button(top, text="Settings", command=lambda: settings_dialog()).pack(side="right")
+    ttk.Button(top, text="About", command=lambda: about_dialog()).pack(side="right")
+    ttk.Button(top, text="Settings", command=lambda: settings_dialog()).pack(side="right", padx=(0, int(8 * k)))
     scan_btn = ttk.Button(top, text="Find installed mods", command=lambda: scan())
     scan_btn.pack(side="right", padx=int(8 * k))
+    app_btn = ttk.Button(top, style="Main.TButton", command=lambda: about_dialog())     # shown when there's an update
 
     addbar = ttk.Frame(root, padding=(side_pad, 0, side_pad, int(14 * k)))
     addbar.pack(fill="x")
@@ -2381,7 +2604,7 @@ def run_gui(engine):
                 tags = tuple(t for t in tags if t != "bold")    # headings are bold already
             if link:
                 tags += ("link", f"go{i}")
-                notes.tag_bind(f"go{i}", "<Button-1>", lambda e, link=link: open_outside(link))
+                notes.tag_bind(f"go{i}", "<Button-1>", lambda e, link=link: link() if callable(link) else open_outside(link))
             notes.insert("end", text, tags)
         notes.configure(state="disabled")
         notes.yview_moveto(0)
@@ -2412,8 +2635,15 @@ def run_gui(engine):
             about.append(f"{latest['label']} released {nice_date(latest['date'])}")
         meta_text.set("   \u00b7   ".join(about))
         state_text.set(text)
-        state_label.configure(foreground=MUTED if code in ("off", "unknown") else COLORS[code])
+        state_label.configure(foreground=MUTED if code in ("off", "unknown", "skipped") else COLORS[code])
         pieces = []
+        if code == "skipped":
+            pieces += [(f"You skipped {latest['label']}. ", ("p", "dim"), None),
+                       ("Offer it again", ("p",), unskip), ("\n", ("p",), None), ("\n", ("gap",), None)]
+        if inst and inst.get("changed"):
+            pieces += [("This mod's files changed since they were installed, and they don't match a version on "
+                        "GitHub. Updating replaces them, but you can roll back.\n", ("p", "dim"), None),
+                       ("\n", ("gap",), None)]
         if inst and inst.get("download"):
             pieces += [(f"Unpacked to {inst['download']}\n", ("p", "dim"), None), ("\n", ("gap",), None)]
         if latest:
@@ -2430,7 +2660,7 @@ def run_gui(engine):
             m, (code, text) = engine.mods[r], engine.status(r)
             old = m["installed"]["label"] if m["installed"] else ""
             new = m["latest"]["label"] if m["latest"] else ""
-            version = f"{old} \u2192 {new}" if old and new and code in ("update", "unsure", "got") else old or new or "-"
+            version = f"{old} \u2192 {new}" if old and new and old != new and code in ("update", "unsure", "got", "skipped") else old or new or "-"
             tree.insert("", "end", iid=r, text=r.split("/")[1], image=dot(code), values=(version, text),
                         tags=("off",) if not m["enabled"] else ())
         if rows:
@@ -2451,7 +2681,7 @@ def run_gui(engine):
             b.state(["!disabled" if idle and on[name] else "disabled"])
         fresh = not m or not inst or code in ("update", "unsure")
         buttons["install"].configure(style="Card.Main.TButton" if fresh else "Card.TButton")
-        buttons["install"].configure(text="Update" if code in ("update", "unsure") else "Reinstall" if inst else "Install")
+        buttons["install"].configure(text="Update" if code in ("update", "unsure", "skipped") else "Reinstall" if inst else "Install")
         buttons["toggle"].configure(text="Disable" if not m or m["enabled"] else "Enable")
         scan_btn.state(["!disabled" if idle else "disabled"])
         check_btn.state(["!disabled" if idle and engine.mods else "disabled"])
@@ -2460,6 +2690,34 @@ def run_gui(engine):
         update_all_btn.state(["!disabled" if idle and waiting else "disabled"])
 
     # actions
+    def check_app():
+        """Quietly look for a new version of the app itself."""
+        def work():
+            try:
+                if found := find_app_update():
+                    events.put(("app", found))
+            except (AppError, KeyError, TypeError):
+                pass
+        pool.submit(work)
+
+    looked = [0.0]
+
+    def look_again(event):
+        """Coming back to the window: see if the user has just put a mod's files in place."""
+        if event.widget is not root or busy["n"] or time.time() - looked[0] < 3:
+            return
+        looked[0] = time.time()
+        repos = [r for r in engine.mods if engine.touched(r) or engine.awaited(r)]
+
+        def work():
+            for repo in repos:
+                before = engine.status(repo)
+                text = engine.spot(repo)
+                if text or engine.status(repo) != before:
+                    events.put(("spotted", text))
+        if repos:
+            pool.submit(work)
+
     def add_repo():
         if busy["n"]:
             return
@@ -2480,16 +2738,22 @@ def run_gui(engine):
         if not repos or busy["n"]:
             return
         say(f"Checking {len(repos)} mods...")
-        left = [len(repos)]
+        left, found = [len(repos)], []
 
-        def one(_):
+        def one(text):
             left[0] -= 1
+            if text:
+                found.append(text)
             if not left[0]:
                 n = sum(engine.status(r)[0] == "update" for r in engine.mods)
+                skipped = sum(engine.status(r)[0] == "skipped" for r in engine.mods)
                 failed = sum(bool(m["error"]) for m in engine.mods.values())
                 say(f"Checked at {datetime.now():%H:%M}. " +
                     (f"{n} update{'s' * (n != 1)} available. " if n else "No updates. " if failed < len(repos) else "")
+                    + (f"{skipped} skipped. " if skipped else "")
                     + (f"{failed} couldn't be checked. " if failed else "")
+                    + (found[0] + " " if len(found) == 1 else
+                       f"Found {len(found)} mods you updated yourself. " if found else "")
                     + ("Your GitHub token was rejected. Add a new one in Settings." if TOKEN["rejected"] else ""))
         for r in repos:
             background(lambda r=r: engine.check(r), one)
@@ -2794,6 +3058,9 @@ def run_gui(engine):
         engine.save()
         refresh()
 
+    def unskip():
+        simple(engine.unskip)
+
     def open_folder():
         m = engine.mods[selected()]
         inst = m["installed"]
@@ -2813,7 +3080,10 @@ def run_gui(engine):
         item("Options", options_dialog, True)
         menu.add_separator()
         item("Open its folder", open_folder, inst and (inst["files"] or inst.get("download")))
-        item("Skip this version", skip, engine.status(selected())[0] in ("update", "unsure"))
+        if engine.status(selected())[0] == "skipped":
+            item("Stop skipping this version", unskip, True)
+        else:
+            item("Skip this version", skip, engine.status(selected())[0] in ("update", "unsure"))
         item("I already have the latest installed", lambda: simple(engine.mark_installed),
              m["latest"] and engine.status(selected())[0] != "ok")
         item("Choose where its files go", lambda: install(ask=True), m["latest"])
@@ -3213,7 +3483,7 @@ def run_gui(engine):
         ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=int(520 * k),
                   text="The style is picked for you when you browse to a folder. Use names inside the root "
                        "folder, or full paths.").pack(anchor="w")
-        ttk.Checkbutton(f, text="Check for updates when the app opens", variable=start).pack(
+        ttk.Checkbutton(f, text="Check for mod and app updates when the app opens", variable=start).pack(
             anchor="w", pady=(12, 0))
         row = ttk.Frame(f)
         row.pack(fill="x", pady=(12, 0))
@@ -3269,6 +3539,99 @@ def run_gui(engine):
         ok_cancel(d, f, "Save", ok)
         run_dialog(d)
 
+    def about_dialog():
+        d, f = dialog("About")
+        head = ttk.Frame(f)
+        head.pack(fill="x")
+        ttk.Label(head, image=icons[0]).pack(side="left", padx=(0, int(14 * k)))
+        names = ttk.Frame(head)
+        names.pack(side="left")
+        ttk.Label(names, text=APP, style="Title.TLabel").pack(anchor="w")
+        ttk.Label(names, text=f"Version {VERSION} for {'Windows' if WINDOWS else 'Linux'}",
+                  style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
+        ttk.Label(f, justify="left", wraplength=int(460 * k),
+                  text="Finds, installs and updates GTA 6 mods from GitHub. It only copies files and never runs "
+                       "anything it downloads, apart from its own updates.").pack(anchor="w", pady=(16, 0))
+        ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=int(460 * k),
+                  text=f"Made by {HOME_REPO.split('/')[0]}. Not affiliated with Rockstar Games.").pack(
+            anchor="w", pady=(8, 0))
+        info = tk.StringVar()
+        ttk.Label(f, textvariable=info, justify="left", wraplength=int(460 * k)).pack(anchor="w", pady=(18, 0))
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(10, 0))
+        go = ttk.Button(row)
+        go.pack(side="left")
+        news = ttk.Button(row, text="What's new", command=lambda: open_outside(app_update[0]["url"]))
+        ttk.Button(row, text="Close", command=d.destroy).pack(side="right")
+        ttk.Button(row, text="Open on GitHub", command=lambda: open_outside("https://github.com/" + HOME_REPO)).pack(
+            side="right", padx=8)
+
+        def offer(text=None):
+            new = app_update[0]
+            if new:
+                info.set(text or f"{new['label']} is available.")
+                go.configure(text="Update and restart" if app_package() else "Get it on GitHub",
+                             style="Main.TButton", command=update)
+                news.pack(side="left", padx=8)
+            else:
+                info.set(text or "The app looks for its own updates when it opens.")
+                go.configure(text="Check for app updates", command=check)
+            go.state(["!disabled"])
+
+        def check():
+            go.state(["disabled"])
+            info.set("Checking...")
+
+            def work():
+                try:
+                    return find_app_update(), "You have the latest version."
+                except AppError as e:
+                    return None, "The app's GitHub page isn't public or was moved." if "private" in str(e) else f"{e}."
+
+            def done(result):
+                if result[0]:
+                    events.put(("app", result[0]))
+                    app_update[0] = result[0]
+                if d.winfo_exists():
+                    offer(None if result[0] else result[1])
+            background(work, done)
+
+        def update():
+            new = app_update[0]
+            if not app_package():
+                open_outside(new["url"])
+                return
+            if busy["n"]:
+                info.set("Wait until the app has finished what it's doing, then try again.")
+                return
+            go.state(["disabled"])
+            info.set(f"Downloading {new['label']}. The app restarts by itself when it's done.")
+
+            def work():
+                try:
+                    install_app_update(new, progress)
+                except AppError as e:
+                    return str(e)
+
+            def done(problem):
+                if not problem:
+                    root.after(10, finish)
+                elif d.winfo_exists():
+                    offer(problem)
+                else:
+                    messagebox.showerror(APP, problem, parent=root)
+            background(work, done)
+
+        def finish():
+            try:
+                restart_app()
+            except OSError:
+                messagebox.showinfo(APP, "The update is installed. Open the app again to use it.", parent=root)
+            root.destroy()
+            pool.shutdown(wait=False, cancel_futures=True)
+        offer()
+        run_dialog(d)
+
     tree.bind("<<TreeviewSelect>>", lambda e: (show_notes(), refresh_buttons()))
     tree.bind("<Double-1>", lambda e: selected() and open_outside("https://github.com/" + selected()))
 
@@ -3278,6 +3641,7 @@ def run_gui(engine):
         root.destroy()
         pool.shutdown(wait=True, cancel_futures=True)
     root.protocol("WM_DELETE_WINDOW", close)
+    root.bind("<FocusIn>", look_again)
 
     for leftover in engine.data.glob("work-*"):
         shutil.rmtree(leftover, ignore_errors=True)
@@ -3294,6 +3658,9 @@ def run_gui(engine):
         root.after(100, first_run)
     elif engine.settings["check_on_start"]:
         root.after(300, check_all)
+    if engine.settings["check_on_start"]:
+        root.after(600, check_app)
+    root.after(5000, clear_old_updates)
     root.mainloop()
 
 
