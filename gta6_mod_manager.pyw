@@ -965,12 +965,81 @@ class Engine:
         with self.lock:
             mod["latest"], mod["error"] = latest, error
             self.save()
-        return None if error else self.spot(repo, releases)
+        gone = self.look_for_gone(repo)
+        return gone if error else self.spot(repo, releases) or gone
+
+    # noticing mods the user deleted or moved by hand
+    def gone(self, repo):
+        """(missing files, "all" or "some" or None) for an installed mod."""
+        mod = self.mods[repo]
+        inst = mod["installed"]
+        try:
+            # A drive that isn't connected doesn't mean the mods were deleted.
+            files = [f for f in inst["files"] if switchable(f)] if inst and folders(self.settings) else []
+        except AppError:
+            files = []
+
+        def there(f):
+            # While a mod is off, the normal name can hold the file it replaced.
+            return off(f["path"]).is_file() or (
+                Path(f["path"]).is_file() and (mod["enabled"] or not f.get("original")))
+        lost = [f for f in files if not there(f)]
+        if len(lost) == len(files):
+            return lost, "all" if lost else None
+        lost = [f for f in lost if not f.get("loose")]      # may not even be part of this mod
+        return lost, "some" if lost else None
+
+    def look_for_gone(self, repo):
+        """Note whether a mod's files were deleted, following them if they were only moved.
+        Returns a message if that changed. Never touches the files."""
+        with self.spotting:
+            inst = self.mods[repo]["installed"]
+            lost, now = self.gone(repo)
+            moved = self._find_moved(repo, lost) if lost else {}
+            with self.lock:
+                if self.mods.get(repo, {}).get("installed") is not inst or not inst:
+                    return None
+                if moved:
+                    for f in inst["files"]:
+                        f["path"] = moved.get(f["path"], f["path"])
+                    inst["adopted"] = True      # updates go where the user put it
+                    now = self.gone(repo)[1]
+                if now == inst.get("gone") and not moved:
+                    return None
+                inst["gone"] = now
+                self.save()
+            name = repo.split("/")[1]
+            return f"{name}'s files were deleted." if now == "all" else \
+                f"Some of {name}'s files were deleted." if now else f"Found {name} where you moved it." if moved else None
+
+    def _find_moved(self, repo, lost):
+        """{old path: new path} for missing files that turn up unchanged elsewhere in the mod folders."""
+        names = {}
+        for row in self.find_local():
+            for p in row["files"]:
+                names.setdefault(p.name.lower(), []).append(p)
+        out, dirs = {}, {}
+        for f in lost:
+            old = Path(f["path"])
+            same = [p for p in names.get(old.name.lower(), [])
+                    if actual(p) == (p if self.mods[repo]["enabled"] else off(p))
+                    and self.look(actual(p))["sha"] == f["sha"]]
+            if len(same) == 1:
+                out[f["path"]] = str(same[0])
+                dirs[old.parent] = same[0].parent
+        for f in self.mods[repo]["installed"]["files"] if out else []:
+            old = Path(f["path"])       # settings files that moved along
+            new = dirs.get(old.parent, old.parent) / old.name
+            if f["path"] not in out and not actual(old).is_file() and new.is_file() and not self.owner_of(new):
+                out[f["path"]] = str(new)
+        return out
 
     # noticing mods the user updated by hand
     def touched(self, repo):
-        """Has a file of this mod been replaced since it was last looked at? Reads no contents."""
+        """Has a file of this mod been replaced or deleted since it was last looked at? Reads no contents."""
         inst = self.mods[repo]["installed"]
+        if inst and self.gone(repo)[1] != inst.get("gone"):
+            return True
         for f in inst["files"] if inst else []:
             path = actual(f["path"])
             old = self.cache["files"].get(norm(path))
@@ -1027,7 +1096,9 @@ class Engine:
                     inst["changed"] = bool(changed)
                     self.save()
                 return None
-            files = {norm(f["path"]): dict(f) for f in inst["files"]}
+            theirs = {norm(f["path"]) for f in hit["files"]}
+            files = {norm(f["path"]): dict(f) for f in inst["files"]    # without ones this version dropped
+                     if norm(f["path"]) in theirs or not switchable(f) or actual(f["path"]).is_file()}
             for path, sha in changed.items():
                 files[norm(path)]["sha"] = sha
             for f in hit["files"]:
@@ -1037,6 +1108,7 @@ class Engine:
             new = dict(inst, id=rel["id"], label=rel["label"], date=rel["date"], changed=False,
                        asset_id=hit["asset"]["id"] if rel["assets"] else None, files=list(files.values()))
             mod["installed"] = new
+            new["gone"] = self.gone(repo)[1]
             if mod["skip"] == rel["id"]:
                 mod["skip"] = None
             if (mod.get("fetched") or {}).get("id") == rel["id"]:
@@ -1079,6 +1151,8 @@ class Engine:
         """(code, text) shown in the table."""
         m = self.mods[repo]
         inst, latest = m["installed"], m["latest"]
+        if inst and inst.get("gone") == "all":
+            return "gone", "Files deleted"
         if m["error"]:
             return "error", m["error"]
         if not latest:
@@ -1103,6 +1177,8 @@ class Engine:
             return "update", "Re-uploaded by author" + tail
         if self.awaited(repo):
             return "got", "Downloaded, not installed"
+        if inst.get("gone"):
+            return "gone", "Some files deleted" + tail
         if not m["enabled"]:
             return "off", "Disabled"
         if inst.get("changed"):
@@ -1264,6 +1340,8 @@ class Engine:
                     continue
                 self._remove_file(f)
             stale = mod["previous"]
+            if previous and not previous["files"]:
+                previous = None     # nothing to go back to
             mod.update(installed=record, previous=previous, skip=None, enabled=True, fetched=None)
             self.save()
         except BaseException as e:
@@ -2553,7 +2631,7 @@ def run_gui(engine):
 
     BG, PANEL, FIELD, LINE, SEL = "#0f1118", "#171a24", "#20242f", "#2d3240", "#272c3b"
     TEXT, MUTED, DIM, ACCENT = "#e9ebf3", "#949bb0", "#5b6175", "#ff6aa6"
-    COLORS = {"update": "#ffb454", "unsure": "#ffb454", "ok": "#5fd39a", "error": "#ff7676", "new": "#b79cff",
+    COLORS = {"update": "#ffb454", "unsure": "#ffb454", "ok": "#5fd39a", "error": "#ff7676", "gone": "#ff7676", "new": "#b79cff",
               "off": DIM, "unknown": DIM, "skipped": DIM, "got": "#6db3ff"}
 
     if WINDOWS:
@@ -2971,6 +3049,14 @@ def run_gui(engine):
         if code == "skipped":
             pieces += [(f"You skipped {latest['label']}. ", ("p", "dim"), None),
                        ("Offer it again", ("p",), unskip), ("\n", ("p",), None), ("\n", ("gap",), None)]
+        if code == "gone":
+            pieces += [("All of this mod's files are gone from your launcher's folders. Press Reinstall to put "
+                        "them back, or " if inst["gone"] == "all" else
+                        "Some of this mod's files are gone from your launcher's folders. Press Reinstall to put "
+                        "them back, or ", ("p", "dim"), None),
+                       ("take it off your list", ("p",), forget) if inst["gone"] == "all" else
+                       ("keep it as it is", ("p",), lambda: simple(engine.mark_installed)),
+                       (".\n", ("p", "dim"), None), ("\n", ("gap",), None)]
         if inst and inst.get("changed"):
             pieces += [("This mod's files changed since they were installed, and they don't match a version on "
                         "GitHub. Updating replaces them, but you can roll back.\n", ("p", "dim"), None),
@@ -2984,8 +3070,8 @@ def run_gui(engine):
 
     def refresh():
         repo = selected()
-        order = {"update": 0, "unsure": 1, "error": 2, "new": 3}
-        rows = sorted(engine.mods, key=lambda r: (order.get(engine.status(r)[0], 4), r.split("/")[1].lower()))
+        order = {"gone": 0, "update": 1, "unsure": 2, "error": 3, "new": 4}
+        rows = sorted(engine.mods, key=lambda r: (order.get(engine.status(r)[0], 5), r.split("/")[1].lower()))
         tree.delete(*tree.get_children())
         for r in rows:
             m, (code, text) = engine.mods[r], engine.status(r)
@@ -3010,7 +3096,7 @@ def run_gui(engine):
         }
         for name, b in buttons.items():
             b.state(["!disabled" if idle and on[name] else "disabled"])
-        fresh = not m or not inst or code in ("update", "unsure")
+        fresh = not m or not inst or code in ("update", "unsure", "gone")
         buttons["install"].configure(style="Card.Main.TButton" if fresh else "Card.TButton")
         buttons["install"].configure(text="Update" if code in ("update", "unsure", "skipped") else "Reinstall" if inst else "Install")
         buttons["toggle"].configure(text="Disable" if not m or m["enabled"] else "Enable")
@@ -3043,7 +3129,8 @@ def run_gui(engine):
         def work():
             for repo in repos:
                 before = engine.status(repo)
-                text = engine.spot(repo)
+                text = engine.look_for_gone(repo)
+                text = engine.spot(repo) or text
                 if text or engine.status(repo) != before:
                     events.put(("spotted", text))
         if repos:
@@ -3079,12 +3166,14 @@ def run_gui(engine):
                 n = sum(engine.status(r)[0] == "update" for r in engine.mods)
                 skipped = sum(engine.status(r)[0] == "skipped" for r in engine.mods)
                 failed = sum(bool(m["error"]) for m in engine.mods.values())
+                gone = sum(engine.status(r)[0] == "gone" for r in engine.mods)
                 say(f"Checked at {datetime.now():%H:%M}. " +
                     (f"{n} update{'s' * (n != 1)} available. " if n else "No updates. " if failed < len(repos) else "")
                     + (f"{skipped} skipped. " if skipped else "")
                     + (f"{failed} couldn't be checked. " if failed else "")
-                    + (found[0] + " " if len(found) == 1 else
-                       f"Found {len(found)} mods you updated yourself. " if found else "")
+                    + (f"{gone} mod{'s have' if gone != 1 else ' has'} deleted files. " if gone else "")
+                    + (found[0] + " " if len(found) == 1 and not gone else
+                       f"{len(found)} mods changed on disk. " if len(found) > 1 and not gone else "")
                     + ("Your GitHub token was rejected. Add a new one in Settings." if TOKEN["rejected"] else ""))
         for r in repos:
             background(lambda r=r: engine.check(r), one)

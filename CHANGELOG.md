@@ -4,8 +4,9 @@ Each release on GitHub gets its notes from the section with its version number.
 
 ## 0.10.2
 
-- Fixed: mods went into `mods`, `plugins` and `scripts` in the main folder for Larp launchers (LarpCity and Larp More Better) instead of the ones inside `bin`. Loader files now go in `bin` too.
+- Fixed: mods went into `mods`, `plugins` and `scripts` in the main folder for Larp launchers (LarpCity and Larp More Better) instead of the ones inside `bin`, even when the mod came with its own copies of those folders. Loader files now go in `bin` too.
 - If the app already put mods in the wrong folders, it offers to move them the next time you open it. Your settings files and disabled mods are kept as they are.
+- Fixed: **Check for updates** now notices when a mod's files were deleted. You can reinstall the mod or take it off your list. If you only moved the files, the app follows them.
 
 ## 0.10.1
 
