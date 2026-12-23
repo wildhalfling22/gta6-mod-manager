@@ -2,6 +2,10 @@
 
 Each release on GitHub gets its notes from the section with its version number.
 
+## 0.20.1
+
+- On Larp launchers that keep their mods in `bin`, the `mods` folder in the main folder is now ignored. **Find installed mods** no longer looks there. If a mod on your list has files there, the app offers once to move them to `bin/mods`.
+
 ## 0.20.0
 
 - New: the app checks for mod and app updates by itself every half hour, and when you come back to its window. This happens in the background without pop-ups. You can turn it off in **Settings**.

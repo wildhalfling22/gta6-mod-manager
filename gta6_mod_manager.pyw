@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 APP = "GTA 6 Mod Manager"
-VERSION = "0.20.0"
+VERSION = "0.20.1"
 HOME_REPO = "wildhalfling22/gta6-mod-manager"     # where the app's own releases are
 API = "https://api.github.com"
 LOG = logging.getLogger("gta6-mod-manager")
@@ -640,6 +640,13 @@ def expand(text):
 def is_larp(root):
     """LarpCity and Larp More Better keep the program that runs the game in bin."""
     return any((Path(root) / "bin").glob("[Ll][Aa][Rr][Pp]*.[Ee][Xx][Ee]"))
+
+
+def ignored_mods(where):
+    """The mods folder in the root of a Larp launcher that keeps its mods in bin, else None."""
+    root = where["root"]
+    unused = is_larp(root) and norm(root / "bin") in map(norm, where["mods"].parents)
+    return root / "mods" if unused else None
 
 
 def style_folders(root, in_bin):
@@ -1633,6 +1640,7 @@ class Engine:
         root, out = where["root"], {}
         old = [(base / d, where[d]) for base in (root, root / "bin") for d in sorted(KNOWN_DIRS)]
         current = {norm(p) for p in where.values()}
+        unused = ignored_mods(where)
 
         def target(path, rules):
             chosen = [root / expand(t[5:]) for t in rules if t.startswith("path:")]
@@ -1648,12 +1656,13 @@ class Engine:
             return None
         for repo, mod in self.mods.items():
             inst = mod["installed"]
-            # Mods found by scanning stay where they were found.
-            if not inst or inst.get("adopted") or mod["layout"] != "auto":
+            if not inst or mod["layout"] != "auto":
                 continue
             rules = set(mod.get("rules", {}).values())
             files = inst["files"] + (mod["previous"]["files"] if mod["previous"] else [])
-            moves = {f["path"]: str(t) for f in files if (t := target(Path(f["path"]), rules))}
+            moves = {f["path"]: str(t) for f in files if (t := target(Path(f["path"]), rules))
+                     # Mods found by scanning stay where they were found, unless that folder isn't used.
+                     and (not inst.get("adopted") or unused in Path(f["path"]).parents)}
             if any(f["path"] in moves for f in inst["files"]):
                 out[repo] = moves
         return out
@@ -1897,6 +1906,10 @@ class Engine:
                 for sub in ("mods", "plugins", "scripts"):
                     if (Path(base) / name / sub).is_dir():
                         places.append(Path(base) / name / sub)
+        unused = ignored_mods(where)
+        if unused and norm(unused) not in map(norm, self.settings.get("extra", [])):
+            done.add(norm(unused))      # also keeps the search of the whole folder out of it
+            report["unused"] = str(unused)
         for place in places:
             if norm(place) not in done:
                 done.add(norm(place))
@@ -1923,6 +1936,8 @@ class Engine:
         for key, text in (("tracked", "already on your list"), ("disabled", "in a disabled folder")):
             if self.report[key]:
                 lines.append(f"Not shown: {self.report[key]} {text}")
+        if self.report.get("unused"):
+            lines.append(f"Not searched: {self.report['unused']}, because your launcher uses {self.settings['dlls']}")
         return "\n".join(lines)
 
     def scan(self, say=lambda text: None):
@@ -4258,6 +4273,11 @@ def run_gui(engine):
         """Mods installed before the folder settings changed can follow them."""
         st = engine.settings
         now = [st[n] for n in ("game", "dlls", "plugins", "scripts", "loader")]
+        try:
+            if ignored_mods(folders(st)):
+                now.append("bin only")
+        except AppError:
+            return
         if busy["n"] or st.get("placed_for") == now:
             return
         wrong = engine.misplaced()
