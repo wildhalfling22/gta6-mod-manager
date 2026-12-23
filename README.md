@@ -2,8 +2,6 @@
 
 A desktop app for Windows and Linux that finds, installs and updates GTA 6 mods hosted on GitHub.
 
-Current version: 0.10.0
-
 ![The main window, with a list of mods and the selected mod's release notes](docs/main.png)
 
 ## Features
