@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 APP = "GTA 6 Mod Manager"
-VERSION = "0.20.1"
+VERSION = "0.20.2"
 HOME_REPO = "wildhalfling22/gta6-mod-manager"     # where the app's own releases are
 API = "https://api.github.com"
 LOG = logging.getLogger("gta6-mod-manager")
@@ -1122,8 +1122,7 @@ class Engine:
         """Look for a newer version. Returns a message if the files on disk turned out to be another one.
         A quiet check, which the user didn't ask for, raises TryLater rather than showing it on the mod."""
         if is_local(repo):
-            gone = self.look_for_gone(repo)
-            return self.spot(repo) or gone
+            return self.inspect(repo)
         mod, releases = self.mods[repo], []
         try:
             releases = fetch_releases(repo)
@@ -1141,12 +1140,20 @@ class Engine:
         with self.lock:
             mod["latest"], mod["error"] = latest, error
             self.save()
-        gone = self.look_for_gone(repo)
-        return gone if error else self.spot(repo, releases) or gone
+        return self.look_for_gone(repo) if error else self.inspect(repo, releases)
+
+    def inspect(self, repo, releases=None):
+        """Compare a mod's files with what was installed. Returns a message if something changed."""
+        gone = self.look_for_gone(repo, releases)
+        if not (found := self.spot(repo, releases)):
+            return gone
+        self.look_for_gone(repo, releases)      # another version can have other files
+        return found
 
     # noticing mods the user deleted or moved by hand
     def gone(self, repo):
-        """(missing files, "all" or "some" or None) for an installed mod."""
+        """(missing files, "all" or "some" or None) for an installed mod. Quick, and only a first impression:
+        look_for_gone decides whether they were really deleted."""
         mod = self.mods[repo]
         inst = mod["installed"]
         try:
@@ -1157,34 +1164,88 @@ class Engine:
 
         def there(f):
             # While a mod is off, the normal name can hold the file it replaced.
-            return off(f["path"]).is_file() or (
-                Path(f["path"]).is_file() and (mod["enabled"] or not f.get("original")))
+            path = Path(f["path"])
+            return off(path).is_file() or path.is_file() and (mod["enabled"] or not f.get("original")) or any(
+                p.is_file() for p in (      # switched off by the launcher itself
+                    path.parent / OFF / path.name, path.parent / "disabled" / path.name, Path(f"{path}.off")))
         lost = [f for f in files if not there(f)]
         if len(lost) == len(files):
             return lost, "all" if lost else None
         lost = [f for f in lost if not f.get("loose")]      # may not even be part of this mod
         return lost, "some" if lost else None
 
-    def look_for_gone(self, repo):
+    def _has_installer(self, mod, releases):
+        """Does this mod come with a program that installs it? None if that can't be found out now."""
+        inst, latest = mod["installed"], mod["latest"]
+        if "installer" in inst:
+            return inst["installer"]
+
+        def runs(names):
+            return any(PurePosixPath(n.lower()).suffix in RUNNABLE_EXT for n in names)
+        assets = [a for rel in [latest, *(releases or [])] if rel for a in rel["assets"]]
+        names = {Path(f["path"]).name.lower() for f in inst["files"]}
+        if names & VISE_FILES or runs([*names, *mod.get("rules", {}), *(a["name"] for a in latest["assets"])]):
+            return True
+        packed = [a for a in assets if is_packed(a["name"])]
+        asset = next((a for a in packed if a["id"] == inst.get("asset_id")), None) or max(
+            packed, key=lambda a: score_asset(a["name"]), default=None)
+        if not asset:
+            return False
+        ctx = self._scan_begin()
+        try:
+            inside = self._listing(asset, [], ctx)
+        except (AppError, OSError):
+            inside = None
+        finally:
+            shutil.rmtree(ctx["dir"], ignore_errors=True)
+        return None if inside is None else runs(inside)
+
+    def _really_gone(self, mod, lost, how, releases):
+        """An installer may move, rename or clear up the files it was given, so for a mod that has one,
+        missing files only count once nothing of the mod is left anywhere."""
+        inst = mod["installed"]
+        has = self._has_installer(mod, releases)
+        if has is not None:
+            inst["installer"] = has
+        if has is False:
+            return how
+        if how == "some":
+            return None
+        if has is None:
+            return inst.get("gone")     # find out next time
+        names = tuple(Path(f["path"]).name.lower() for f in lost
+                      if Path(f["path"]).suffix.lower() in PLUGIN_EXT | SCRIPT_EXT | {".dll"})
+        present = set(self.present)     # every file name find_local just saw
+        if unused := ignored_mods(folders(self.settings)):
+            present |= {p.name.lower() for p in unused.rglob("*")}
+        return "all" if names and not any(
+            p == n or p.startswith(n + ".") for p in present for n in names) else None
+
+    def look_for_gone(self, repo, releases=None):
         """Note whether a mod's files were deleted, following them if they were only moved.
         Returns a message if that changed. Never touches the files."""
         with self.spotting:
-            inst = self.mods[repo]["installed"]
-            lost = self.gone(repo)[0]
+            mod = self.mods[repo]
+            inst = mod["installed"]
+            lost, how = self.gone(repo)
             moved = self._find_moved(repo, lost) if lost else {}
+            really = self._really_gone(mod, lost, how, releases) if lost and len(moved) < len(lost) else None
             with self.lock:
                 if self.mods.get(repo, {}).get("installed") is not inst or not inst:
                     return None
-                now = self.gone(repo)[1]    # again, in case the app itself was just moving the files
                 if moved:
                     for f in inst["files"]:
                         f["path"] = moved.get(f["path"], f["path"])
                     inst["adopted"] = True      # updates go where the user put it
-                    now = self.gone(repo)[1]
-                if now == inst.get("gone") and not moved:
+                left = self.gone(repo)[1]       # again, in case the app itself was just moving the files
+                now = left and really and (left if not inst.get("installer") else really)
+                same = now == inst.get("gone") and not moved
+                if same and left == inst.get("lost"):
                     return None
-                inst["gone"] = now
+                inst.update(gone=now, lost=left)
                 self.save()
+                if same:
+                    return None
             name = repo.split("/")[1]
             return f"{name}'s files were deleted." if now == "all" else \
                 f"Some of {name}'s files were deleted." if now else f"Found {name} where you moved it." if moved else None
@@ -1215,7 +1276,7 @@ class Engine:
     def touched(self, repo):
         """Has a file of this mod been replaced or deleted since it was last looked at? Reads no contents."""
         inst = self.mods[repo]["installed"]
-        if inst and self.gone(repo)[1] != inst.get("gone"):
+        if inst and self.gone(repo)[1] != inst.get("lost", inst.get("gone")):
             return True
         for f in inst["files"] if inst else []:
             path = actual(f["path"])
@@ -1285,7 +1346,6 @@ class Engine:
             new = dict(inst, id=rel["id"], label=rel["label"], date=rel["date"], changed=False,
                        asset_id=hit["asset"]["id"] if rel["assets"] else None, files=list(files.values()))
             mod["installed"] = new
-            new["gone"] = self.gone(repo)[1]
             if mod["skip"] == rel["id"]:
                 mod["skip"] = None
             if (mod.get("fetched") or {}).get("id") == rel["id"]:
@@ -1505,6 +1565,9 @@ class Engine:
                                + "\n".join(plan["conflicts"][:10]))
             record = {"id": latest["id"], "label": latest["label"], "date": latest["date"],
                       "asset_id": plan["asset"]["id"], "files": []}
+            if not plan["source"]:
+                record["installer"] = any(PurePosixPath(e["rel"].lower()).suffix in RUNNABLE_EXT
+                                          for e in plan["entries"])
             if mod["installed"] and mod["installed"].get("adopted"):
                 record["adopted"] = True
             if plan["mode"] == "download":
@@ -3428,8 +3491,7 @@ def run_gui(engine):
         def work():
             for repo in repos:
                 before = engine.status(repo)
-                text = engine.look_for_gone(repo)
-                text = engine.spot(repo) or text
+                text = engine.inspect(repo)
                 if text or engine.status(repo) != before:
                     events.put(("spotted", text))
         if repos:

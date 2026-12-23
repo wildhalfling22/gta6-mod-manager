@@ -2,6 +2,11 @@
 
 Each release on GitHub gets its notes from the section with its version number.
 
+## 0.20.2
+
+- Fixed: mods that come with their own installer, such as VISE, were marked **Files deleted** or **Some files deleted** after the installer moved or cleared up its files. Mods that were marked by mistake go back to normal at the next check.
+- Mods you switched off in the Larp More Better launcher no longer count as deleted.
+
 ## 0.20.1
 
 - On Larp launchers that keep their mods in `bin`, the `mods` folder in the main folder is now ignored. **Find installed mods** no longer looks there. If a mod on your list has files there, the app offers once to move them to `bin/mods`.
