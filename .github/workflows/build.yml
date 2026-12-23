@@ -16,6 +16,14 @@ permissions:
 concurrency: build
 
 jobs:
+  notes:
+    # Stops here, before the slow part, if this version has no notes yet.
+    if: inputs.release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 release_notes.py "$(sed -n 's/^VERSION = "\([0-9.]*\)"$/\1/p' gta6_mod_manager.pyw)"
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 20
@@ -91,7 +99,7 @@ jobs:
 
   release:
     if: inputs.release && github.ref == 'refs/heads/main'
-    needs: [windows, linux]
+    needs: [notes, windows, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -108,9 +116,17 @@ jobs:
         run: |
           version=$(sed -n 's/^VERSION = "\([0-9.]*\)"$/\1/p' gta6_mod_manager.pyw)
           test -n "$version"
+          python3 release_notes.py "$version" > notes.md
           if gh release view "v$version" >/dev/null 2>&1; then
             gh release upload "v$version" files/* --clobber
           else
-            gh release create "v$version" files/* --target "$GITHUB_SHA" --generate-notes \
+            gh release create "v$version" files/* --target "$GITHUB_SHA" --notes-file notes.md \
               --title "GTA 6 Mod Manager $version"
           fi
+      - name: Bring every release's notes in line with CHANGELOG.md
+        run: |
+          for tag in $(gh release list --limit 100 --json tagName --jq '.[].tagName'); do
+            if python3 release_notes.py "${tag#v}" > notes.md; then
+              gh release edit "$tag" --notes-file notes.md
+            fi
+          done

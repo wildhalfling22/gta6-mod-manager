@@ -1,0 +1,25 @@
+# Changelog
+
+Each release on GitHub gets its notes from the section with its version number.
+
+## 0.10.1
+
+- Tests the app's own updater. Nothing else has changed since 0.10.0.
+
+## 0.10.0
+
+The first public version, for Windows and Linux.
+
+### Mods
+- Add a mod by pasting its GitHub link, then install, update, roll back, disable or uninstall it.
+- Find mods you already have and see which ones need updates. Files that belong together are grouped.
+- Choose where each file goes. Launchers that use `mods` and ones that use `bin/mods` both work.
+- Skip an update, and bring it back later if you change your mind.
+- Mods you update by hand are noticed, and their version is corrected for you.
+- Read each mod's release notes in the app.
+
+### App
+- The app checks for its own updates and installs them with one click.
+- **Settings > Help** fills in a bug report or feature request on GitHub. Tokens, user names, folder locations and the names of private mods are taken out of the log first.
+- An optional GitHub token raises the limit from 60 to 5,000 checks an hour.
+- On Linux, the app uses your desktop's own folder picker and can add itself to your app menu.

@@ -51,7 +51,7 @@ Run `./build_linux.sh`. It needs PyInstaller and [appimagetool](https://github.c
 
 ### On GitHub
 
-The **Build** workflow in the **Actions** tab makes the Windows and Linux downloads. Press **Run workflow** to start it. If you own the repository, tick the release box to also put the files on the release for the current version.
+The **Build** workflow in the **Actions** tab makes the Windows and Linux downloads. Press **Run workflow** to start it. If you own the repository, tick the release box to also put the files on the release for the current version. The release notes come from that version's section in [CHANGELOG.md](CHANGELOG.md).
 
 ## Portable use
 
