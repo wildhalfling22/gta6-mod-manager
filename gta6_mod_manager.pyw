@@ -38,7 +38,7 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 APP = "GTA 6 Mod Manager"
-VERSION = "0.10.2"
+VERSION = "0.20.0"
 HOME_REPO = "wildhalfling22/gta6-mod-manager"     # where the app's own releases are
 API = "https://api.github.com"
 LOG = logging.getLogger("gta6-mod-manager")
@@ -129,6 +129,10 @@ class AppError(Exception):
     """A problem worth showing to the user as-is."""
 
 
+class TryLater(AppError):
+    """GitHub can't be reached or won't answer right now, which says nothing about the mod."""
+
+
 class NeedsAssetChoice(AppError):
     def __init__(self, assets):
         super().__init__("This release has several downloads. Pick one with Install / Update.")
@@ -158,14 +162,51 @@ def github_token():
     return "" if TOKEN["rejected"] else TOKEN["saved"] or os.environ.get("GITHUB_TOKEN", "").strip()
 
 
+REPLIES = {}                        # (path, token) -> (etag, reply) from this session
+LIMIT = {"left": None, "reset": 0}  # what GitHub last said about the hourly limit
+AUTO_EVERY = 30 * 60                # seconds between checks while the app is open
+
+
+def note_limit(headers):
+    try:
+        LIMIT.update(left=int(headers["X-RateLimit-Remaining"]), reset=int(headers["X-RateLimit-Reset"]))
+    except (KeyError, TypeError, ValueError):
+        pass
+
+
+def can_check(mods, age, focus):
+    """May the app check by itself now? age is how many seconds ago it last did.
+    Without a token GitHub allows only 60 requests an hour, so keep some for what the user does."""
+    if age < (60 if github_token() else 300) if focus else age < AUTO_EVERY:
+        return False
+    if LIMIT["left"] is None or time.time() >= LIMIT["reset"]:
+        return True
+    cost = mods + 1     # one for the app itself
+    return LIMIT["left"] >= (2 * cost + 10 if focus else min(cost, 50))
+
+
 def api_open(path, token):
+    old = REPLIES.get((path, token))
     req = urllib.request.Request(API + path, headers={
         "Accept": "application/vnd.github+json", "User-Agent": f"GTA6ModManager/{VERSION}"})
     if token:
         # "Unredirected" means it is never passed on if GitHub points us at another site.
         req.add_unredirected_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.load(r)
+    if old:
+        # If nothing changed GitHub just says so, which doesn't count towards a token's limit.
+        req.add_header("If-None-Match", old[0])
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            note_limit(r.headers)
+            reply = json.load(r)
+            if r.headers.get("ETag"):
+                REPLIES[path, token] = (r.headers["ETag"], reply)
+            return reply
+    except urllib.error.HTTPError as e:
+        note_limit(e.headers)
+        if e.code == 304 and old:
+            return old[1]
+        raise
 
 
 def api_get(path):
@@ -186,14 +227,14 @@ def api_get(path):
         if e.code in (403, 429):
             if e.headers.get("X-RateLimit-Remaining") == "0":
                 reset = int(e.headers.get("X-RateLimit-Reset") or time.time())
-                raise AppError("GitHub limit hit, retry after "
+                raise TryLater("GitHub limit hit, retry after "
                                + datetime.fromtimestamp(reset).strftime("%H:%M")) from None
-            raise AppError("GitHub refused access") from None
-        raise AppError(f"GitHub error {e.code}") from None
+            raise TryLater("GitHub refused access") from None
+        raise TryLater(f"GitHub error {e.code}") from None
     except (urllib.error.URLError, TimeoutError, OSError):
-        raise AppError("Can't reach GitHub") from None
+        raise TryLater("Can't reach GitHub") from None
     except ValueError:
-        raise AppError("GitHub sent an unreadable reply") from None
+        raise TryLater("GitHub sent an unreadable reply") from None
 
 
 def check_token(token):
@@ -950,12 +991,17 @@ class Engine:
         LOG.info("On the list: %s", repo)
         return repo
 
-    def check(self, repo):
-        """Look for a newer version. Returns a message if the files on disk turned out to be another one."""
+    def check(self, repo, quiet=False):
+        """Look for a newer version. Returns a message if the files on disk turned out to be another one.
+        A quiet check, which the user didn't ask for, raises TryLater rather than showing it on the mod."""
         mod, releases = self.mods[repo], []
         try:
             releases = fetch_releases(repo)
             latest, error = fetch_latest(repo, mod["prerelease"], releases), None
+        except TryLater as e:
+            if quiet:
+                raise
+            latest, error = mod["latest"], str(e)
         except AppError as e:
             latest, error = mod["latest"], str(e)
         except (KeyError, TypeError, IndexError):
@@ -994,11 +1040,12 @@ class Engine:
         Returns a message if that changed. Never touches the files."""
         with self.spotting:
             inst = self.mods[repo]["installed"]
-            lost, now = self.gone(repo)
+            lost = self.gone(repo)[0]
             moved = self._find_moved(repo, lost) if lost else {}
             with self.lock:
                 if self.mods.get(repo, {}).get("installed") is not inst or not inst:
                     return None
+                now = self.gone(repo)[1]    # again, in case the app itself was just moving the files
                 if moved:
                     for f in inst["files"]:
                         f["path"] = moved.get(f["path"], f["path"])
@@ -2850,6 +2897,11 @@ def run_gui(engine):
                     if ev[1]:
                         say(ev[1])
                     refresh()
+                elif ev[0] == "checked":
+                    if ev[1]:
+                        refresh()
+                    if ev[1] or status.get().startswith("Checked at"):
+                        say(check_summary(ev[2]))
                 elif ev[0] == "app":
                     app_update[0] = ev[1]
                     app_btn.configure(text=f"Update app to {ev[1]['label']}")
@@ -3124,6 +3176,7 @@ def run_gui(engine):
         if event.widget is not root or busy["n"] or time.time() - looked[0] < 3:
             return
         looked[0] = time.time()
+        auto_check(focus=True)
         repos = [r for r in engine.mods if engine.touched(r) or engine.awaited(r)]
 
         def work():
@@ -3151,10 +3204,72 @@ def run_gui(engine):
         say(f"Checking {repo}...")
         background(lambda: engine.check(repo), lambda _: say(f"Added {repo}."))
 
+    checked = {"at": 0.0, "running": False}
+
+    def auto_check(focus=False):
+        """Check in the background: no pop-ups, and the buttons stay usable."""
+        if not engine.settings["check_on_start"] or not engine.settings["game"] or busy["n"] or checked["running"] \
+                or root.grab_current() or not can_check(len(engine.mods), time.time() - checked["at"], focus):
+            return
+        checked.update(at=time.time(), running=True)
+        repos = list(engine.mods)
+
+        def work():
+            changed, found = False, []
+            try:
+                for repo in repos:
+                    if repo not in engine.mods:
+                        continue
+                    before = engine.status(repo), engine.mods[repo]["latest"]
+                    try:
+                        text = engine.check(repo, quiet=True)
+                    except TryLater as e:
+                        if LIMIT["left"] == 0 or "reach" in str(e):
+                            raise       # the rest would fail too
+                        continue
+                    except KeyError:
+                        continue        # taken off the list meanwhile
+                    if text:
+                        found.append(text)
+                    if repo in engine.mods and (text or before != (engine.status(repo), engine.mods[repo]["latest"])):
+                        changed = True
+                if new := find_app_update():
+                    events.put(("app", new))
+            except AppError as e:
+                LOG.info("Automatic check stopped: %s", e)
+                if changed:
+                    events.put(("checked", True, found))
+            except Exception:
+                LOG.exception("Automatic check")
+            else:
+                events.put(("checked", changed, found))
+            finally:
+                checked["running"] = False
+        pool.submit(work)
+
+    def every_minute():
+        auto_check()
+        root.after(60_000, every_minute)
+
+    def check_summary(found):
+        repos = engine.mods
+        codes = [engine.status(r)[0] for r in repos]
+        n, skipped, gone = (codes.count(c) for c in ("update", "skipped", "gone"))
+        failed = sum(bool(m["error"]) for m in repos.values())
+        return (f"Checked at {datetime.now():%H:%M}. "
+                + (f"{n} update{'s' * (n != 1)} available. " if n else "No updates. " if failed < len(repos) else "")
+                + (f"{skipped} skipped. " if skipped else "")
+                + (f"{failed} couldn't be checked. " if failed else "")
+                + (f"{gone} mod{'s have' if gone != 1 else ' has'} deleted files. " if gone else "")
+                + (found[0] + " " if len(found) == 1 and not gone else
+                   f"{len(found)} mods changed on disk. " if len(found) > 1 and not gone else "")
+                + ("Your GitHub token was rejected. Add a new one in Settings." if TOKEN["rejected"] else ""))
+
     def check_all():
         repos = list(engine.mods)
         if not repos or busy["n"]:
             return
+        checked["at"] = time.time()
         say(f"Checking {len(repos)} mods...")
         left, found = [len(repos)], []
 
@@ -3163,18 +3278,7 @@ def run_gui(engine):
             if text:
                 found.append(text)
             if not left[0]:
-                n = sum(engine.status(r)[0] == "update" for r in engine.mods)
-                skipped = sum(engine.status(r)[0] == "skipped" for r in engine.mods)
-                failed = sum(bool(m["error"]) for m in engine.mods.values())
-                gone = sum(engine.status(r)[0] == "gone" for r in engine.mods)
-                say(f"Checked at {datetime.now():%H:%M}. " +
-                    (f"{n} update{'s' * (n != 1)} available. " if n else "No updates. " if failed < len(repos) else "")
-                    + (f"{skipped} skipped. " if skipped else "")
-                    + (f"{failed} couldn't be checked. " if failed else "")
-                    + (f"{gone} mod{'s have' if gone != 1 else ' has'} deleted files. " if gone else "")
-                    + (found[0] + " " if len(found) == 1 and not gone else
-                       f"{len(found)} mods changed on disk. " if len(found) > 1 and not gone else "")
-                    + ("Your GitHub token was rejected. Add a new one in Settings." if TOKEN["rejected"] else ""))
+                say(check_summary(found))
         for r in repos:
             background(lambda r=r: engine.check(r), one)
 
@@ -3938,8 +4042,10 @@ def run_gui(engine):
         ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=int(520 * k),
                   text="The style is picked for you when you browse to a folder. Use names inside the root "
                        "folder, or full paths.").pack(anchor="w")
-        ttk.Checkbutton(f, text="Check for mod and app updates when the app opens", variable=start).pack(
+        ttk.Checkbutton(f, text="Check for mod and app updates automatically", variable=start).pack(
             anchor="w", pady=(12, 0))
+        ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=int(520 * k),
+                  text="When the app opens, every half hour, and when you come back to its window.").pack(anchor="w")
         row = ttk.Frame(f)
         row.pack(fill="x", pady=(12, 0))
         about = tk.StringVar()
@@ -4145,7 +4251,7 @@ def run_gui(engine):
                              style="Main.TButton", command=update)
                 news.pack(side="left", padx=8)
             else:
-                info.set(text or "The app looks for its own updates when it opens.")
+                info.set(text or "The app looks for its own updates while it's open.")
                 go.configure(text="Check for app updates", command=check)
             go.state(["!disabled"])
 
@@ -4235,7 +4341,9 @@ def run_gui(engine):
                 check_all()
         root.after(300, begin)
     if engine.settings["check_on_start"]:
+        checked["at"] = time.time()
         root.after(600, check_app)
+    root.after(60_000, every_minute)
     root.after(5000, clear_old_updates)
     root.mainloop()
 

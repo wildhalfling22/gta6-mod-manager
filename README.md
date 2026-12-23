@@ -8,6 +8,7 @@ A desktop app for Windows and Linux that finds, installs and updates GTA 6 mods 
 
 - Add a mod by pasting its GitHub link, then install, update, roll back, disable or uninstall it.
 - Find mods you already have installed and check whether they need updates.
+- Check for updates every half hour and when you come back to the window.
 - Update a mod by hand if you prefer. The app compares its files with the mod's releases and notices the new version by itself.
 - Skip an update you don't want, and bring it back later if you change your mind.
 - Sort files into the launcher's root, `mods`, `plugins` and `scripts` folders, including launchers that use `bin/mods` and similar. You can choose where each file goes.
