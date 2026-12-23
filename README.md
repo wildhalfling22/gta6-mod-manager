@@ -28,9 +28,21 @@ You need Python 3.9 or newer with Tk. There is nothing else to install.
 
     python gta6_mod_manager.pyw
 
-To build the Linux downloads, run `./build_linux.sh`. It needs PyInstaller and appimagetool.
-
 On first start, pick your launcher's main folder.
+
+## Build it yourself
+
+### Windows
+
+1. Install [Python](https://www.python.org/downloads/) 3.9 or newer. Keep **tcl/tk and IDLE** ticked if the installer asks.
+2. On this page, press **Code > Download ZIP** and extract it.
+3. Double-click `build_windows.bat`.
+
+Your app is `dist\GTA6ModManager.exe`. The script downloads PyInstaller into the `build` folder, so it adds nothing to your own Python. You can delete `build` afterwards.
+
+### Linux
+
+Run `./build_linux.sh`. It needs PyInstaller and [appimagetool](https://github.com/AppImage/appimagetool). The downloads are put in `dist`.
 
 ## Portable use
 

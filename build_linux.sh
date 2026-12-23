@@ -32,11 +32,8 @@ Terminal=false
 Categories=Game;
 StartupWMClass=Gta6-mod-manager
 EOF
-"$PYTHON" - "$APPDIR/gta6-mod-manager.png" <<'EOF'
-import runpy, sys
-app = runpy.run_path("gta6_mod_manager.pyw", run_name="build")
-open(sys.argv[1], "wb").write(app["icon_png"](256))
-EOF
+"$PYTHON" build_files.py build
+cp build/icon.png "$APPDIR/gta6-mod-manager.png"
 ln -s gta6-mod-manager.png "$APPDIR/.DirIcon"
 ARCH=$ARCH "${APPIMAGETOOL:-appimagetool}" --no-appstream \
     ${APPIMAGE_RUNTIME:+--runtime-file "$APPIMAGE_RUNTIME"} "$APPDIR" "dist/$NAME-$ARCH.AppImage"
