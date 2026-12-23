@@ -53,16 +53,18 @@ jobs:
       - name: Get the build tools
         # conda-forge's Python and Tk also run on much older Linux systems than this one.
         run: |
-          "$CONDA/bin/conda" create -y -q -p "$RUNNER_TEMP/env" --override-channels -c conda-forge \
-            python=3.12 "tk=8.6.*=xft*" pyinstaller xorg-libx11 xorg-libxft xorg-libxrender fontconfig
           cd "$RUNNER_TEMP"
+          curl -fsSL -o micromamba https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-linux-64
           curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
           curl -fsSL -o runtime https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
           sha256sum -c <<'EOF'
           ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool
+          73ffc9f5294c552c6abf3c647a014e3076a19e6dccd01286302e923a1cba9d1d  micromamba
           2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime
           EOF
-          chmod +x appimagetool
+          chmod +x appimagetool micromamba
+          ./micromamba create -y -q -r "$RUNNER_TEMP/mamba" -p "$RUNNER_TEMP/env" --override-channels -c conda-forge \
+            python=3.12 "tk=8.6.*=xft*" pyinstaller xorg-libx11 xorg-libxft xorg-libxrender fontconfig
           sudo apt-get update -q
           sudo apt-get install -y -q xvfb xdotool
       - name: Build
