@@ -4,6 +4,8 @@ A desktop app for Windows and Linux that finds, installs and updates GTA 6 mods 
 
 Current version: 0.10.0
 
+![The main window, with a list of mods and the selected mod's release notes](docs/main.png)
+
 ## Features
 
 - Add a mod by pasting its GitHub link, then install, update, roll back, disable or uninstall it.
@@ -15,6 +17,8 @@ Current version: 0.10.0
 - Update the app itself with one click when there's a new release.
 
 The app only copies files. It never runs anything it downloads, apart from its own updates.
+
+![The window that lists mods you already have and whether they need updates](docs/find-mods.png)
 
 ## Download
 
@@ -47,6 +51,10 @@ Your app is `dist\GTA6ModManager.exe`. The script downloads PyInstaller into the
 
 Run `./build_linux.sh`. It needs PyInstaller and [appimagetool](https://github.com/AppImage/appimagetool). The downloads are put in `dist`.
 
+### On GitHub
+
+The **Build** workflow in the **Actions** tab makes the Windows and Linux downloads. Press **Run workflow** to start it. If you own the repository, tick the release box to also put the files on the release for the current version.
+
 ## Portable use
 
 Make a folder named `GTA6ModManager-data` next to the program before you first open it, and everything is saved there. Otherwise your data is kept in:
@@ -57,3 +65,11 @@ Make a folder named `GTA6ModManager-data` next to the program before you first o
 ## GitHub token (optional)
 
 A token raises GitHub's limit from 60 to 5,000 checks an hour. Add one in **Settings**, or set `GITHUB_TOKEN`. It is stored only on your computer and sent only to GitHub.
+
+## Problems
+
+[Report a bug](../../issues/new?template=bug_report.yml) with your system, your launcher and a link to the mod. Never paste your GitHub token there.
+
+## License
+
+[MIT](LICENSE). This project isn't affiliated with Rockstar Games.

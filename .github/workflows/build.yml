@@ -1,0 +1,114 @@
+# Builds the Windows and Linux downloads. Start it from the Actions tab with "Run workflow".
+# Tick "release" to also put the files on the release for the version in gta6_mod_manager.pyw.
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Put the files on this version's release (made if there isn't one yet)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency: build
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build
+        shell: cmd
+        run: build_windows.bat nopause
+      - name: Check that it opens
+        shell: pwsh
+        run: |
+          Start-Process dist\GTA6ModManager.exe
+          foreach ($i in 1..30) {
+            Start-Sleep 2
+            $titles = (Get-Process GTA6ModManager -ErrorAction SilentlyContinue).MainWindowTitle | Where-Object { $_ }
+            if ($titles -match '^(GTA 6 Mod Manager|Welcome)$') { "Opened: $titles"; exit 0 }
+            if ($titles) { "Unexpected window: $titles" }
+          }
+          "The app's window never appeared."
+          exit 1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/GTA6ModManager.exe
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Get the build tools
+        # conda-forge's Python and Tk also run on much older Linux systems than this one.
+        run: |
+          "$CONDA/bin/conda" create -y -q -p "$RUNNER_TEMP/env" --override-channels -c conda-forge \
+            python=3.12 "tk=8.6.*=xft*" pyinstaller xorg-libx11 xorg-libxft xorg-libxrender fontconfig
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl -fsSL -o runtime https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          sha256sum -c <<'EOF'
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool
+          2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime
+          EOF
+          chmod +x appimagetool
+          sudo apt-get update -q
+          sudo apt-get install -y -q xvfb xdotool
+      - name: Build
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: |
+          export PATH="$RUNNER_TEMP/env/bin:$PATH"
+          APPIMAGETOOL="$RUNNER_TEMP/appimagetool" APPIMAGE_RUNTIME="$RUNNER_TEMP/runtime" ./build_linux.sh
+      - name: Check that both open
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: |
+          for app in dist/GTA6ModManager-x86_64.AppImage dist/GTA6ModManager/GTA6ModManager; do
+            timeout 60 xvfb-run -a sh -c '"$0" & xdotool search --sync --onlyvisible --name "^GTA 6 Mod Manager$"' "$app"
+            echo "Opened: $app"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: |
+            dist/GTA6ModManager-x86_64.AppImage
+            dist/GTA6ModManager-linux.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: inputs.release && github.ref == 'refs/heads/main'
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish
+        run: |
+          version=$(sed -n 's/^VERSION = "\([0-9.]*\)"$/\1/p' gta6_mod_manager.pyw)
+          test -n "$version"
+          if gh release view "v$version" >/dev/null 2>&1; then
+            gh release upload "v$version" files/* --clobber
+          else
+            gh release create "v$version" files/* --target "$GITHUB_SHA" --generate-notes \
+              --title "GTA 6 Mod Manager $version"
+          fi

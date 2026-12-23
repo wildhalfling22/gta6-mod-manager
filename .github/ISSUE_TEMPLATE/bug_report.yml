@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in GTA 6 Mod Manager doesn't work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is for problems with the mod manager itself. If a mod installs fine but breaks in the game, tell the mod's author instead.
+        **Never paste your GitHub token here.**
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Say what you did, what you expected and what happened instead. Paste any error message word for word.
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: Your system
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux, AppImage
+        - Linux, .tar.gz
+        - Running from source
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: It's in the About window.
+      placeholder: 0.10.0
+    validations:
+      required: true
+  - type: input
+    id: launcher
+    attributes:
+      label: Launcher
+      description: The launcher or loader you play with, and whether your mods are in "mods" or "bin/mods".
+      placeholder: VODKA, root/mods
+  - type: input
+    id: mod
+    attributes:
+      label: Link to the mod
+      description: If the problem is with one mod, paste its GitHub link.
+      placeholder: https://github.com/owner/mod
+  - type: textarea
+    id: more
+    attributes:
+      label: Screenshots or anything else
+      description: Drag images in here.
