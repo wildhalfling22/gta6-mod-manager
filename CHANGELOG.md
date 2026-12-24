@@ -4,6 +4,7 @@ Each release on GitHub gets its notes from the section with its version number.
 
 ## 0.20.3
 
+- Larp launchers now use the right folders: `mods` in the main folder, `bin/plugins` and `bin/scripts`. If an earlier version put your mods in `bin/mods`, the app offers to move them. The main `mods` folder is searched for mods again. Game files that Larp reads from `bin/mods/stream` still go there.
 - Fixed: **Add from PC** did nothing when pressed while the app was checking for updates. All the other buttons for your mods now work during a check too.
 - **Add from PC** opens a small window with the choices instead of a menu. If the app is in the middle of something else, it says so.
 - Checking for updates is quicker when some mods have missing files.

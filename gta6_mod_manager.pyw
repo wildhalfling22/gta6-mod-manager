@@ -642,20 +642,25 @@ def is_larp(root):
     return any((Path(root) / "bin").glob("[Ll][Aa][Rr][Pp]*.[Ee][Xx][Ee]"))
 
 
-def ignored_mods(where):
-    """The mods folder in the root of a Larp launcher that keeps its mods in bin, else None."""
+STYLE = 2   # goes up when the folders picked for a launcher change
+
+
+def larp_bin_mods(where):
+    """bin/mods on a Larp launcher that keeps its mods in the root's mods folder, else None.
+    Larp only wants game files there, in bin/mods/stream."""
     root = where["root"]
-    unused = is_larp(root) and norm(root / "bin") in map(norm, where["mods"].parents)
-    return root / "mods" if unused else None
+    return root / "bin/mods" if is_larp(root) and norm(where["mods"]) == norm(root / "mods") else None
 
 
 def style_folders(root, in_bin):
-    """Folder settings for root/mods (VODKA style) or root/bin/mods (Larp style)."""
+    """Folder settings for VODKA style (all in the root) or Larp style (plugins and scripts in bin)."""
     root, pre = Path(root), "bin/" if in_bin else ""
     # Windows only loads loader files from beside the .exe that runs the game.
     beside = in_bin and (is_larp(root) or (not any(root.glob("*.exe")) and any((root / "bin").glob("*.exe"))))
-    return {"dlls": pre + "mods", "plugins": pre + "plugins", "scripts": pre + "scripts",
-            "loader": "bin" if beside else "."}
+    # Larp loads .dll mods from the root's mods folder. Another launcher may have its own in bin.
+    mods_in_bin = in_bin and not is_larp(root) and (root / "bin/mods").is_dir()
+    return {"dlls": "bin/mods" if mods_in_bin else "mods", "plugins": pre + "plugins",
+            "scripts": pre + "scripts", "loader": "bin" if beside else "."}
 
 
 def detect_style(root):
@@ -796,6 +801,9 @@ def make_plan(stage, mod, settings, rules=None, source=False):
             return None
         i = known_index(f)
         if i is not None:
+            larp_bin = larp_bin_mods(where)
+            if larp_bin and len(f.parts) > i + 2 and [p.lower() for p in f.parts[i:i + 2]] == ["mods", "stream"]:
+                return larp_bin.joinpath("stream", *f.parts[i + 2:])    # where Larp reads game files from
             return where[f.parts[i].lower()].joinpath(*f.parts[i + 1:])
         if place := loader_place(f):
             return place
@@ -1041,14 +1049,19 @@ class Engine:
                 self.mods = saved["mods"]
             except (ValueError, KeyError, TypeError):
                 shutil.copy(self.file, self.data / f"state-damaged-{int(time.time())}.json")
-        # Versions before 0.10.2 could pick the wrong folders for Larp launchers, so look once more.
+        # Earlier versions could pick the wrong folders for Larp launchers, so look once more.
         # Folders the user typed themselves are left alone.
-        if self.settings["game"] and not self.settings.get("style_checked"):
+        checked = self.settings.get("style_checked")
+        if self.settings["game"] and checked != STYLE:
             game = expand(self.settings["game"])
-            now = {n: self.settings[n] for n in ("dlls", "plugins", "scripts", "loader")}
-            if now in ({**style_folders(game, b), "loader": "."} for b in (False, True)) and game.is_dir():
-                self.settings.update(detect_style(game))
-                self.settings["style_checked"] = True
+            now = tuple(self.settings[n] for n in ("dlls", "plugins", "scripts", "loader"))
+            picked = {("bin/mods", "bin/plugins", "bin/scripts", "bin")}
+            if not checked:
+                picked |= {("mods", "plugins", "scripts", "."), ("bin/mods", "bin/plugins", "bin/scripts", ".")}
+            if game.is_dir():
+                if now in picked and (not checked or is_larp(game)):
+                    self.settings.update(detect_style(game))
+                self.settings["style_checked"] = STYLE
         self._unpark()
         self._load_token()
 
@@ -1217,8 +1230,6 @@ class Engine:
         names = tuple(Path(f["path"]).name.lower() for f in lost
                       if Path(f["path"]).suffix.lower() in PLUGIN_EXT | SCRIPT_EXT | {".dll"})
         present = set(self.present)     # every file name find_local just saw
-        if unused := ignored_mods(folders(self.settings)):
-            present |= {p.name.lower() for p in unused.rglob("*")}
         return "all" if names and not any(
             p == n or p.startswith(n + ".") for p in present for n in names) else None
 
@@ -1716,7 +1727,7 @@ class Engine:
         root, out = where["root"], {}
         old = [(base / d, where[d]) for base in (root, root / "bin") for d in sorted(KNOWN_DIRS)]
         current = {norm(p) for p in where.values()}
-        unused = ignored_mods(where)
+        larp_bin = larp_bin_mods(where)
 
         def target(path, rules):
             chosen = [root / expand(t[5:]) for t in rules if t.startswith("path:")]
@@ -1724,6 +1735,8 @@ class Engine:
                 return None     # the user typed this folder
             for base, new in old:
                 if norm(base) not in current and base in path.parents:
+                    if base == larp_bin and base / "stream" in path.parents:
+                        return None
                     return new / path.relative_to(base)
             loader = path.stem.lower() in PROXY_DLLS and path.suffix.lower() in CONFIG_EXT | {".dll"} \
                 or path.name.lower() in LOADER_CORE
@@ -1737,8 +1750,8 @@ class Engine:
             rules = set(mod.get("rules", {}).values())
             files = inst["files"] + (mod["previous"]["files"] if mod["previous"] else [])
             moves = {f["path"]: str(t) for f in files if (t := target(Path(f["path"]), rules))
-                     # Mods found by scanning stay where they were found, unless that folder isn't used.
-                     and (not inst.get("adopted") or unused in Path(f["path"]).parents)}
+                     # Mods found by scanning stay put, except in bin/mods, where 0.20.1 moved some.
+                     and (not inst.get("adopted") or larp_bin in Path(f["path"]).parents)}
             if any(f["path"] in moves for f in inst["files"]):
                 out[repo] = moves
         return out
@@ -1982,10 +1995,6 @@ class Engine:
                 for sub in ("mods", "plugins", "scripts"):
                     if (Path(base) / name / sub).is_dir():
                         places.append(Path(base) / name / sub)
-        unused = ignored_mods(where)
-        if unused and norm(unused) not in map(norm, self.settings.get("extra", [])):
-            done.add(norm(unused))      # also keeps the search of the whole folder out of it
-            report["unused"] = str(unused)
         for place in places:
             if norm(place) not in done:
                 done.add(norm(place))
@@ -2012,8 +2021,6 @@ class Engine:
         for key, text in (("tracked", "already on your list"), ("disabled", "in a disabled folder")):
             if self.report[key]:
                 lines.append(f"Not shown: {self.report[key]} {text}")
-        if self.report.get("unused"):
-            lines.append(f"Not searched: {self.report['unused']}, because your launcher uses {self.settings['dlls']}")
         return "\n".join(lines)
 
     def scan(self, say=lambda text: None):
@@ -2832,11 +2839,10 @@ def issue_url(template, **fields):
 def bug_url(engine, report, what="", repo=""):
     """(address of a filled-in bug report, whether the whole log fitted)"""
     st, scrub = engine.settings, report["scrub"]
-    style = "root/bin/mods" if st["dlls"].startswith("bin/") else "root/" + st["dlls"]
     what = scrub.clean(what.strip())[:1500]
     fields = dict(title=what.splitlines()[0][:80] if what else "", what=what,
                   system=f"{report['summary'].splitlines()[1][8:]}, {package_name()}", version=VERSION,
-                  launcher=scrub.clean(f"Mods are in {style}"),
+                  launcher=scrub.clean(f"Folders: {st['dlls']}, {st['plugins']}, {st['scripts']}"),
                   mod=f"https://github.com/{repo}" if repo in report["public"] else "")
     log = report["log"].splitlines()
     keep = len(log)
@@ -4338,7 +4344,7 @@ def run_gui(engine):
         if not finished:
             close()
             return
-        engine.settings.update(detect_style(chosen[0]), game=str(chosen[0]), style_checked=True)
+        engine.settings.update(detect_style(chosen[0]), game=str(chosen[0]), style_checked=STYLE)
         engine.save()
         say(f"Using {chosen[0]}")
         if messagebox.askyesno(APP, "Look for mods you already have in this folder?", parent=root):
@@ -4382,11 +4388,6 @@ def run_gui(engine):
         """Mods installed before the folder settings changed can follow them."""
         st = engine.settings
         now = [st[n] for n in ("game", "dlls", "plugins", "scripts", "loader")]
-        try:
-            if ignored_mods(folders(st)):
-                now.append("bin only")
-        except AppError:
-            return
         if busy["n"] or st.get("placed_for") == now:
             return
         wrong = engine.misplaced()
@@ -4440,7 +4441,7 @@ def run_gui(engine):
         styles = ttk.Frame(f)
         styles.pack(fill="x", pady=(0, 12))
         ttk.Label(styles, text="Folder style").pack(side="left", padx=(0, 8))
-        for label, in_bin in (("root/mods (VODKA)", False), ("root/bin/mods (Larp)", True)):
+        for label, in_bin in (("VODKA (all in the root)", False), ("Larp (plugins and scripts in bin)", True)):
             ttk.Button(styles, text=label, command=lambda b=in_bin: use_style(
                 style_folders(expand(game.get()), b))).pack(side="left", padx=(0, 8))
         for label, var in ((".dll mods and file replacements go in", dll), (".asi plugins go in", plug),
@@ -4501,7 +4502,7 @@ def run_gui(engine):
             st.update(game=game.get().strip(), plugins=plug.get().strip() or "plugins",
                       scripts=scr.get().strip() or "scripts",
                       dlls=dll.get().strip() or "mods", loader=loader.get().strip() or ".", check_on_start=start.get(),
-                      style_checked=True)
+                      style_checked=STYLE)
             engine.save()
             d.destroy()
             offer_move()

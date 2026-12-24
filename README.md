@@ -12,7 +12,7 @@ A desktop app for Windows and Linux that finds, installs and updates GTA 6 mods 
 - Check for updates every half hour and when you come back to the window.
 - Update a mod by hand if you prefer. The app compares its files with the mod's releases and notices the new version by itself.
 - Skip an update you don't want, and bring it back later if you change your mind.
-- Sort files into the launcher's root, `mods`, `plugins` and `scripts` folders, including launchers that use `bin/mods` and similar. You can choose where each file goes.
+- Sort files into the launcher's root, `mods`, `plugins` and `scripts` folders, including Larp launchers, which use `mods`, `bin/plugins` and `bin/scripts`. You can choose where each file goes.
 - Read each mod's release notes in the app.
 - Update the app itself with one click when there's a new release.
 

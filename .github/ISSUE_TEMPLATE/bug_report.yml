@@ -35,7 +35,7 @@ body:
     id: launcher
     attributes:
       label: Launcher
-      description: The launcher or loader you play with, and whether your mods are in "mods" or "bin/mods".
+      description: The launcher or loader you play with, and which folders your mods are in, such as "mods" or "bin/plugins".
       placeholder: VODKA, root/mods
   - type: input
     id: mod
