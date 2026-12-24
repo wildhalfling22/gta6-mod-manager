@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 APP = "GTA 6 Mod Manager"
-VERSION = "0.20.2"
+VERSION = "0.20.3"
 HOME_REPO = "wildhalfling22/gta6-mod-manager"     # where the app's own releases are
 API = "https://api.github.com"
 LOG = logging.getLogger("gta6-mod-manager")
@@ -1032,6 +1032,7 @@ class Engine:
         self.mods = {}
         self._load_cache()
         self.spotting = threading.Lock()
+        self._local = (0, 0, [])
         self.spotted = {}       # what was already compared without finding a version
         if self.file.exists():
             try:
@@ -1250,10 +1251,22 @@ class Engine:
             return f"{name}'s files were deleted." if now == "all" else \
                 f"Some of {name}'s files were deleted." if now else f"Found {name} where you moved it." if moved else None
 
+    def fresh_look(self):
+        self._local = (0, 0, [])
+
+    def _recent_local(self):
+        """find_local, but a slow answer is reused by the rest of the same check. fresh_look() starts anew."""
+        at, took, rows = self._local
+        if took < .3 or time.time() - at > 60:
+            began = time.time()
+            rows = self.find_local()
+            self._local = (time.time(), time.time() - began, rows)
+        return [dict(r, files=[f for f in r["files"] if not self.owner_of(f)]) for r in rows]
+
     def _find_moved(self, repo, lost):
         """{old path: new path} for missing files that turn up unchanged elsewhere in the mod folders."""
         names = {}
-        for row in self.find_local():
+        for row in self._recent_local():
             for p in row["files"]:
                 names.setdefault(p.name.lower(), []).append(p)
         out, dirs = {}, {}
@@ -3020,12 +3033,15 @@ def run_gui(engine):
             shield = tk.Frame(parent)       # takes the clicks, so only the picker can be used
             shield.place(x=0, y=0, width=1, height=1)
             try:
-                shield.grab_set()
+                try:
+                    shield.grab_set()
+                except tk.TclError:
+                    pass        # only means the window behind stays clickable
                 while proc.poll() is None:
                     root.update()
                     time.sleep(.02)
                 shield.destroy()
-                if before:
+                if before and before.winfo_viewable():
                     before.grab_set()
             except tk.TclError:     # the window was closed meanwhile
                 proc.kill()
@@ -3170,12 +3186,12 @@ def run_gui(engine):
         return pictures[name]
 
     events, pool = queue.Queue(), ThreadPoolExecutor(4)
-    busy = {"n": 0}
+    busy = {"n": 0, "checks": 0}    # work that blocks the buttons, and checks, which don't
     app_update = [None]     # a newer release of this app
 
-    def background(fn, done=None, single=False):
+    def background(fn, done=None, kind="n"):
         """Run fn off the UI thread, then done(result) on it."""
-        busy["n"] += 1
+        busy[kind] += 1
         refresh_buttons()
 
         def work():
@@ -3183,7 +3199,7 @@ def run_gui(engine):
                 result, err = fn(), None
             except Exception as e:  # shown to the user below
                 result, err = None, e
-            events.put(("done", done, result, err))
+            events.put((kind, done, result, err))
         pool.submit(work)
 
     def pump():
@@ -3208,8 +3224,8 @@ def run_gui(engine):
                 elif ev[0] == "progress":
                     show_progress(ev[1] / ev[2] if ev[2] else 0)
                 else:
-                    _, done, result, err = ev
-                    busy["n"] -= 1
+                    kind, done, result, err = ev
+                    busy[kind] -= 1
                     show_progress(0)
                     if err:
                         say("")
@@ -3265,7 +3281,7 @@ def run_gui(engine):
         entry.bind(event, lambda e: root.after(1, show_hint), add="+")
     show_hint()
     ttk.Button(addbar, text="Add mod", command=lambda: add_repo()).pack(side="left", padx=int(8 * k))
-    local_btn = ttk.Button(addbar, text="Add from PC", command=lambda: local_menu(local_btn))
+    local_btn = ttk.Button(addbar, text="Add from PC", command=lambda: choose_local())
     local_btn.pack(side="left", padx=(0, int(20 * k)))
     check_btn = ttk.Button(addbar, text="Check for updates", command=lambda: check_all())
     check_btn.pack(side="left")
@@ -3461,8 +3477,7 @@ def run_gui(engine):
             repo and is_local(repo) and code != "gone") else "Reinstall" if inst else "Install")
         buttons["toggle"].configure(text="Disable" if not m or m["enabled"] else "Enable")
         scan_btn.state(["!disabled" if idle else "disabled"])
-        local_btn.state(["!disabled" if idle else "disabled"])
-        check_btn.state(["!disabled" if idle and engine.mods else "disabled"])
+        check_btn.state(["!disabled" if idle and not busy["checks"] and engine.mods else "disabled"])
         waiting = [r for r in engine.mods if engine.status(r)[0] == "update"]
         update_all_btn.configure(text=f"Update all ({len(waiting)})" if waiting else "Update all")
         update_all_btn.state(["!disabled" if idle and waiting else "disabled"])
@@ -3489,6 +3504,7 @@ def run_gui(engine):
         repos = [r for r in engine.mods if engine.touched(r) or engine.awaited(r)]
 
         def work():
+            engine.fresh_look()
             for repo in repos:
                 before = engine.status(repo)
                 text = engine.inspect(repo)
@@ -3497,8 +3513,15 @@ def run_gui(engine):
         if repos:
             pool.submit(work)
 
-    def add_repo():
+    def still_busy():
+        """Say so instead of ignoring a click while something else is being installed or read."""
         if busy["n"]:
+            messagebox.showinfo(APP, "The app is still working on something else:\n\n"
+                                     f"{status.get() or 'Please wait.'}\n\nTry again when it's done.", parent=root)
+        return bool(busy["n"])
+
+    def add_repo():
+        if still_busy():
             return
         try:
             repo = engine.add(entry.get())
@@ -3510,27 +3533,42 @@ def run_gui(engine):
         refresh()
         tree.selection_set(repo)
         say(f"Checking {repo}...")
-        background(lambda: engine.check(repo), lambda _: say(f"Added {repo}."))
+        background(lambda: engine.check(repo), lambda _: say(f"Added {repo}."), "checks")
 
-    def local_menu(button, repo=None):
+    def choose_local(repo=None):
         """Choose between files and a folder, then install. repo is the mod to replace."""
-        if busy["n"]:
+        if still_busy():
             return
         if not engine.settings["game"]:
             messagebox.showinfo(APP, "Choose your launcher's folder first.", parent=root)
             settings_dialog()
             return
-        menu = tk.Menu(root, tearoff=0, bg=FIELD, fg=TEXT, activebackground=SEL, activeforeground=TEXT, bd=0, font=font)
-        menu.add_command(label="Zip, rar, 7z or mod files", command=lambda: add_local(pick_files(
-            root, "Choose a packed mod, or the files of one mod", last_place[0]), repo))
-        menu.add_command(label="Folder", command=lambda: add_local(list(filter(None, [pick_folder(
-            root, "Choose the mod's folder", last_place[0])])), repo))
-        menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height() + int(4 * k))
+        picked = []
+        d, f = dialog("Add a mod from this PC")
+        ttk.Label(f, text=f"Choose the new version of {title_of(repo)}" if repo else "Add a mod you already have",
+                  style="Title.TLabel").pack(anchor="w")
+        ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=int(440 * k),
+                  text="Packed files like .zip, .7z and .rar work as they are. You'll see where everything goes "
+                       "before anything is copied.").pack(anchor="w", pady=(4, 16))
+
+        def choose(pick):
+            if paths := pick():
+                picked[:] = paths
+                d.destroy()
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+        ttk.Button(row, text="Choose files", style="Main.TButton", command=lambda: choose(lambda: pick_files(
+            d, "Choose a packed mod, or the files of one mod", last_place[0]))).pack(side="left")
+        ttk.Button(row, text="Choose a folder", command=lambda: choose(lambda: list(filter(None, [pick_folder(
+            d, "Choose the mod's folder", last_place[0])])))).pack(side="left", padx=8)
+        ttk.Button(row, text="Cancel", command=d.destroy).pack(side="right")
+        run_dialog(d)
+        add_local(picked, repo)
 
     last_place = [None]
 
     def add_local(paths, repo=None):
-        if not paths or busy["n"]:
+        if not paths or still_busy():
             return
         last_place[0] = str(Path(paths[0]).parent)
         name = local_name([Path(p) for p in paths])[0]
@@ -3548,11 +3586,12 @@ def run_gui(engine):
 
     def auto_check(focus=False):
         """Check in the background: no pop-ups, and the buttons stay usable."""
-        if not engine.settings["check_on_start"] or not engine.settings["game"] or busy["n"] or checked["running"] \
+        if not engine.settings["check_on_start"] or not engine.settings["game"] or busy["n"] or busy["checks"] or checked["running"] \
                 or root.grab_current() or not can_check(
                     sum(not is_local(r) for r in engine.mods), time.time() - checked["at"], focus):
             return
         checked.update(at=time.time(), running=True)
+        engine.fresh_look()
         repos = list(engine.mods)
 
         def work():
@@ -3608,9 +3647,10 @@ def run_gui(engine):
 
     def check_all():
         repos = list(engine.mods)
-        if not repos or busy["n"]:
+        if not repos or busy["n"] or busy["checks"]:
             return
         checked["at"] = time.time()
+        engine.fresh_look()
         say(f"Checking {len(repos)} mods...")
         left, found = [len(repos)], []
 
@@ -3620,8 +3660,15 @@ def run_gui(engine):
                 found.append(text)
             if not left[0]:
                 say(check_summary(found))
+
+        def look(repo):
+            try:
+                return engine.check(repo)
+            except KeyError:
+                if repo in engine.mods:
+                    raise       # not just taken off the list meanwhile
         for r in repos:
-            background(lambda r=r: engine.check(r), one)
+            background(lambda r=r: look(r), one, "checks")
 
     def scan():
         if not engine.settings["game"]:
@@ -3837,7 +3884,7 @@ def run_gui(engine):
         if not repo:
             return
         if is_local(repo):
-            local_menu(buttons["install"], repo)
+            choose_local(repo)
             return
         m = engine.mods[repo]
         if not isinstance(asset, dict):

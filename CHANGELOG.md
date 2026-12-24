@@ -2,6 +2,12 @@
 
 Each release on GitHub gets its notes from the section with its version number.
 
+## 0.20.3
+
+- Fixed: **Add from PC** did nothing when pressed while the app was checking for updates. All the other buttons for your mods now work during a check too.
+- **Add from PC** opens a small window with the choices instead of a menu. If the app is in the middle of something else, it says so.
+- Checking for updates is quicker when some mods have missing files.
+
 ## 0.20.2
 
 - Fixed: mods that come with their own installer, such as VISE, were marked **Files deleted** or **Some files deleted** after the installer moved or cleared up its files. Mods that were marked by mistake go back to normal at the next check.
