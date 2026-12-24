@@ -2,6 +2,16 @@
 
 Each release on GitHub gets its notes from the section with its version number.
 
+## 0.30.0
+
+- **Turn all off** turns off every mod with one press, for example when a game update breaks something. **Turn back on** brings back the ones that were on, and leaves the rest off.
+- **Profiles** save which mods are on, so you can switch between sets of mods.
+- **Find broken mod** helps when your game crashes and you don't know which mod does it. It turns some mods off, you try the game and say whether it's fixed, and after a few rounds it knows which one it is. You can stop halfway, and your mods go back to how they were.
+- **Share** saves your mod list as a small file. A friend can open it to install the same mods, and sees the list before anything is downloaded. Private mods and mods added from your PC are left out.
+- **Play** opens your launcher, and tells you first if mods have updates. It asks which launcher you use the first time.
+- Drop packed mods, files, folders or a shared list on the window to add them.
+- The Settings window is smaller, so it fits on laptop screens.
+
 ## 0.20.3
 
 - Fixed: **Add from PC** did nothing when pressed while the app was checking for updates. All the other buttons for your mods now work during a check too.

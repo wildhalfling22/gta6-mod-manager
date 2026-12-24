@@ -35,11 +35,12 @@ jobs:
       - name: Build
         shell: cmd
         run: build_windows.bat nopause
-      - name: Check that 7-Zip works and is inside
+      - name: Check that 7-Zip works and that it and tkdnd are inside
         shell: cmd
         run: |
           build\7zip\7z.exe i | findstr /c:"Rar5" || exit /b 1
           build\venv\Scripts\pyi-archive_viewer.exe -l dist\GTA6ModManager.exe | findstr /c:"7z.dll" || exit /b 1
+          build\venv\Scripts\pyi-archive_viewer.exe -l dist\GTA6ModManager.exe | findstr /c:"libtkdnd" || exit /b 1
       - name: Check that it opens
         shell: pwsh
         run: |
@@ -95,6 +96,9 @@ jobs:
             echo "Opened: $app"
           done
           dist/GTA6ModManager/_internal/7zip/7zzs i | grep Rar5
+          log=~/.local/share/gta6-mod-updater/log.txt
+          test -s "$log"
+          if grep "Dropping files" "$log"; then exit 1; fi
       - uses: actions/upload-artifact@v7
         with:
           name: linux

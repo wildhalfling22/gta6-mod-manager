@@ -40,7 +40,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 APP = "GTA 6 Mod Manager"
-VERSION = "0.20.3"
+VERSION = "0.30.0"
 HOME_REPO = "wildhalfling22/gta6-mod-manager"     # where the app's own releases are
 API = "https://api.github.com"
 LOG = logging.getLogger("gta6-mod-manager")
@@ -1027,7 +1027,7 @@ class Engine:
         self.file = self.data / "state.json"
         self.lock = threading.RLock()
         self.settings = {"game": "", "plugins": "plugins", "scripts": "scripts", "dlls": "mods", "loader": ".",
-                         "extra": [],
+                         "extra": [], "launcher": "",
                          "check_on_start": True}
         self.mods = {}
         self._load_cache()
@@ -1596,14 +1596,14 @@ class Engine:
                     self.save()
                 return f"Downloaded to {out}"
             if mod["installed"] and not mod["enabled"]:
-                self.set_enabled(repo, True)
+                self._set_enabled(repo, True)
                 was_off = True
             with self.lock:
                 return self._install(repo, mod, plan, record)
         finally:
             self.discard(plan)
             if was_off:
-                self.set_enabled(repo, False)
+                self._set_enabled(repo, False)
 
     def _install(self, repo, mod, plan, record):
         latest = plan["latest"]
@@ -1838,6 +1838,18 @@ class Engine:
         return path.suffix.lower() in CONFIG_EXT and path.is_file() and sha_file(path) != f["sha"]
 
     def set_enabled(self, repo, on):
+        """The user's own choice for one mod, so "Turn back on" leaves it alone from now on."""
+        text = self._set_enabled(repo, on)
+        self._unpause(repo)
+        return text
+
+    def _unpause(self, repo):
+        with self.lock:
+            if repo in self.settings.get("paused", []):
+                self.settings["paused"].remove(repo)
+                self.save()
+
+    def _set_enabled(self, repo, on):
         """Disabling adds .disabled to the end of the mod's file names."""
         with self.lock:
             mod = self.mods[repo]
@@ -1876,7 +1888,217 @@ class Engine:
             self.save()
             return f"{title_of(repo)} {'enabled' if on else 'disabled'}."
 
+    # many mods at once
+    def can_switch(self, repo):
+        inst = self.mods[repo]["installed"]
+        return bool(inst and any(map(switchable, inst["files"])))
+
+    def active(self):
+        """The mods that are on and can be turned off."""
+        return [r for r in self.mods if self.can_switch(r) and self.mods[r]["enabled"]]
+
+    def paused(self):
+        """The mods that "Turn back on" brings back."""
+        return [r for r in self.settings.get("paused", [])
+                if r in self.mods and self.can_switch(r) and not self.mods[r]["enabled"]]
+
+    def _switch(self, wanted):
+        """Turn the wanted mods on and all others off. Returns {repo: why it couldn't be done}.
+        Every mod is saved as it's done, so running this again picks up after an interruption."""
+        todo = [r for r in self.mods if self.can_switch(r) and self.mods[r]["enabled"] != (r in wanted)]
+        problems = {}
+        for repo in sorted(todo, key=lambda r: r in wanted):    # off first, so files are free again
+            try:
+                self._set_enabled(repo, repo in wanted)
+            except AppError as e:
+                problems[repo] = str(e)
+        return problems
+
+    def _remember(self, **changes):
+        with self.lock:
+            for name, value in changes.items():
+                if value is None:
+                    self.settings.pop(name, None)
+                else:
+                    self.settings[name] = value
+            self.save()
+
+    def _not_hunting(self):
+        if self.settings.get("hunt"):
+            raise AppError("You're looking for a broken mod. Finish or stop that first.")
+
+    def pause(self):
+        """Turn every mod off, and remember which ones were on."""
+        self._not_hunting()
+        self._remember(paused=self.active() + self.paused())
+        return self._switch(())
+
+    def resume(self):
+        """Turn on the mods that pause() turned off. Mods that were off before stay off."""
+        self._not_hunting()
+        problems = self._switch({*self.active(), *self.paused()})
+        self._remember(paused=self.paused() or None)
+        return problems
+
+    # profiles: named sets of mods
+    def profiles(self):
+        return self.settings.get("profiles", {})
+
+    def profile_mods(self, name):
+        return [r for r in self.profiles()[name] if r in self.mods and self.can_switch(r)]
+
+    def current_profile(self):
+        """The profile whose mods are exactly the ones that are on, or None."""
+        on = set(self.active())
+        return next((n for n in self.profiles() if set(self.profile_mods(n)) == on), None) if on else None
+
+    def save_profile(self, name):
+        self._not_hunting()
+        name = " ".join(name.split())[:40]
+        if not name:
+            raise AppError("Give the profile a name.")
+        if not self.active():
+            raise AppError("No mods are on right now, so there's nothing to save.")
+        same = next((n for n in self.profiles() if n.lower() == name.lower()), name)
+        self._remember(profiles={**self.profiles(), same: self.active()})
+        return same
+
+    def delete_profile(self, name):
+        self._remember(profiles={n: mods for n, mods in self.profiles().items() if n != name})
+
+    def use_profile(self, name):
+        """Turn on exactly the mods in a profile. The state before is kept until it has worked."""
+        self._not_hunting()
+        before = self.settings.get("switching") or {"on": self.active(), "paused": self.paused()}
+        self._remember(switching=dict(before, name=name))
+        problems = self._switch(self.profile_mods(name))
+        if not problems:
+            self._remember(switching=None, paused=None)
+        return problems
+
+    def undo_profile(self):
+        """Go back to how things were before a profile switch that didn't finish."""
+        before = self.settings["switching"]
+        problems = self._switch(before["on"])
+        if not problems:
+            self._remember(switching=None, paused=before["paused"] or None)
+        return problems
+
+    # Finding a broken mod. With the mods in a fixed order, some first part of the list works and one mod
+    # more doesn't. Halving finds that mod, also when it only breaks together with an earlier one.
+    # "good" is a number of mods that works, "bad" a number that doesn't.
+    def is_loader(self, repo):
+        """Do other mods need this one before they can run?"""
+        names = {Path(f["path"]).name.lower() for f in self.mods[repo]["installed"]["files"]}
+        proxies = {n + ".dll" for n in PROXY_DLLS - {"dxgi", "d3d9", "d3d11", "d3d12"}}     # those are graphics mods
+        return repo in (VISE, VICEHOOK) or bool(names & (LOADER_FILES | proxies))
+
+    def hunt_start(self, keep):
+        self._not_hunting()
+        on = self.active()
+        order = [r for r in on if r not in keep]
+        if not order:
+            raise AppError("There are no mods to test. Turn on the mods you were playing with first."
+                           if not on else "Leave at least one mod to test.")
+        self._remember(hunt={"on": on, "order": order, "found": [], "step": "none", "good": 0,
+                             "bad": len(order), "past": []})
+
+    def hunt_wanted(self):
+        """The mods that should be on for the current test."""
+        h = self.settings["hunt"]
+        tried = {"none": 0, "kept": 0, "half": (h["good"] + h["bad"]) // 2}.get(h["step"], len(h["order"]))
+        return [r for r in h["on"] if r not in h["order"][tried:] and r not in h["found"]]
+
+    def hunt_apply(self):
+        return self._switch(self.hunt_wanted())
+
+    def hunt_left(self):
+        """About how many tests are still to come, with this one."""
+        h = self.settings["hunt"]
+        halves = max(h["bad"] - h["good"] - 1, 0).bit_length()
+        last = len(h["order"]) > 1      # whether the rest works without the mod that was found
+        return {"none": 1 + halves + last, "half": halves + last, "rest": 1}.get(h["step"], 0)
+
+    def hunt_answer(self, broken):
+        """Note how the test went and work out the next one."""
+        h = json.loads(json.dumps(self.settings["hunt"]))
+        h["past"].append({x: y for x, y in self.settings["hunt"].items() if x != "past"})
+        if h["step"] == "none" and broken:
+            h["step"] = "kept"          # it isn't any of the mods that were tested
+        elif h["step"] == "rest" and not broken:
+            h["step"] = "done"
+        else:
+            if h["step"] == "half":
+                h["bad" if broken else "good"] = (h["good"] + h["bad"]) // 2
+            elif h["step"] == "rest":
+                h["bad"] = len(h["order"])
+            h["step"] = "half"
+            if h["bad"] - h["good"] == 1:
+                h["found"].append(h["order"].pop(h["good"]))
+                h["step"] = "rest" if h["good"] < len(h["order"]) else "done"
+        self._remember(hunt=h)
+
+    def hunt_back(self):
+        """Take back the last answer."""
+        h = self.settings["hunt"]
+        self._remember(hunt=dict(h["past"][-1], past=h["past"][:-1]))
+
+    def hunt_end(self, keep_off=False):
+        """Put the mods back as they were, without the broken ones if keep_off."""
+        h = self.settings["hunt"]
+        problems = self._switch([r for r in h["on"] if not (keep_off and r in h["found"])])
+        if not problems:
+            self._remember(hunt=None)
+        return problems
+
+    # sharing the list
+    def shareable(self):
+        """(repos anyone can get, {repo: why it's left out}). Asks GitHub, so not for the UI thread."""
+        have = [r for r, m in self.mods.items() if m["installed"]]
+        left = {r: "added from this PC" for r in have if is_local(r)}
+        ask = [r for r in have if r not in left]
+        with ThreadPoolExecutor(8) as workers:
+            public = [r for r, seen in zip(ask, workers.map(is_public, ask)) if seen]
+        left.update({r: "private, or GitHub couldn't be reached" for r in ask if r not in public})
+        return public, left
+
+    def write_list(self, path, repos):
+        """Only what's needed to get the same mods: no folders, no settings, nothing about this PC."""
+        mods = []
+        for repo in repos:
+            m = self.mods[repo]
+            mods.append({"repo": repo, **({"file": m["pattern"]} if m["pattern"] else {}),
+                         **({"prerelease": True} if m["prerelease"] else {})})
+        try:
+            Path(path).write_text(json.dumps({"app": APP, "format": 1, "mods": mods}, indent=1), "utf-8")
+        except OSError as e:
+            raise AppError(f"Couldn't save the list: {e.strerror or e}") from None
+
+    def install_list(self, wanted, say=lambda text: None, progress=lambda done, total: None):
+        """Install mods from a shared list. Returns (installed repos, {repo: what went wrong})."""
+        good, bad = [], {}
+        for i, item in enumerate(wanted, 1):
+            repo = item["repo"]
+            say(f"Installing {repo} ({i} of {len(wanted)})...")
+            try:
+                known = next((r for r in self.mods if r.lower() == repo.lower()), None)
+                repo = known or self.add(repo)
+                if not known:
+                    self.mods[repo].update(pattern=item["file"], prerelease=item["prerelease"])
+                self.check(repo)
+                if self.mods[repo]["error"]:
+                    raise AppError(self.mods[repo]["error"])
+                self.apply(self.prepare(repo, None, progress))
+                good.append(repo)
+            except AppError as e:
+                bad[repo] = str(e)
+            except Exception as e:      # one bad mod shouldn't stop the rest
+                LOG.exception("Installing %s", repo)
+                bad[repo] = f"Unexpected problem: {e!r}"
+        return good, bad
+
     def uninstall(self, repo, forget=False):
+        self._unpause(repo)
         with self.lock:
             mod = self.mods[repo]
             left = []
@@ -2814,6 +3036,9 @@ def make_report(engine):
               "GitHub token: " + ("rejected" if TOKEN["rejected"] else "set" if github_token() else "not set"),
               f"Folders: dll={st['dlls']} asi={st['plugins']} scripts={st['scripts']} loader={st['loader']}"
               + ("" if st["game"] else ", no launcher folder chosen"),
+              f"Switched: {len(engine.active())} on, {len(engine.paused())} waiting to be turned back on"
+              + (", looking for a broken mod" if st.get("hunt") else "")
+              + (", profile switch not finished" if st.get("switching") else ""),
               "", f"Mods: {len(engine.mods)}"]
     for repo, m in sorted(engine.mods.items()):
         inst, latest = m["installed"], m["latest"]
@@ -2888,6 +3113,107 @@ def save_report(engine, text):
     return path
 
 
+def read_list(path):
+    """The mods in a shared list: [{"repo", "file", "prerelease"}]. The file can come from anyone."""
+    wrong = AppError("That isn't a mod list made with this app.")
+    try:
+        if Path(path).stat().st_size > 1024 ** 2:
+            raise wrong
+        data = json.loads(Path(path).read_text("utf-8-sig"))
+    except OSError as e:
+        raise AppError(f"Couldn't read the list: {e.strerror or e}") from None
+    except (ValueError, RecursionError):
+        raise wrong from None
+    if not isinstance(data, dict) or data.get("app") != APP or not isinstance(data.get("mods"), list):
+        raise wrong
+    if data.get("format") != 1:
+        raise AppError("This list was made with a newer version of the app. Update the app to open it.")
+    out = {}
+    for item in data["mods"][:1000]:
+        try:
+            repo = parse_repo(item["repo"])
+        except (AppError, KeyError, TypeError, AttributeError):
+            continue
+        file = item.get("file")
+        out.setdefault(repo.lower(), {"repo": repo, "prerelease": item.get("prerelease") is True,
+                                      "file": file if isinstance(file, str) and len(file) <= 200 else ""})
+    if not out:
+        raise AppError("There are no mods in that list.")
+    return list(out.values())
+
+
+# ------------------------------------------------ starting the launcher ----
+
+def find_launcher(engine):
+    """The program in the launcher's folder that looks like the launcher, or None."""
+    root = expand(engine.settings["game"])
+    if not engine.settings["game"] or not root.is_dir():
+        return None
+    ours = {norm(f["path"]) for m in engine.mods.values() if m["installed"] for f in m["installed"]["files"]}
+    found = [p for p in root.iterdir() if p.is_file() and norm(p) not in ours
+             and p.suffix.lower() in ({".exe"} if WINDOWS else {".exe", ".appimage", ".sh", ""})
+             and (p.suffix.lower() == ".exe" or os.access(p, os.X_OK))
+             and not re.search(r"unins|setup|crash|redist|update|helper|install", p.name, re.I)]
+    named = [p for p in found if re.search(r"launcher", p.stem, re.I)] or [
+        p for p in found if re.search(r"larp|vodka|victory", p.stem, re.I)] or found
+    return str(named[0]) if len(named) == 1 else None
+
+
+def start_launcher(target):
+    """Open the launcher the user chose: a program, or an address such as steam://rungameid/123."""
+    if re.match(r"[a-z][a-z0-9+.-]+://", target, re.I):
+        open_outside(target)
+        return
+    path = expand(target)
+    if not path.is_file():
+        raise AppError(f"The launcher isn't there any more:\n{path}\n\nChoose it again in Settings.")
+    if WINDOWS:
+        import ctypes
+        kept = {n: os.environ.pop(n) for n in ("TCL_LIBRARY", "TK_LIBRARY") if n in os.environ}
+        if FROZEN:      # otherwise the launcher looks for its files in this app's folder first
+            ctypes.windll.kernel32.SetDllDirectoryW(None)
+        try:
+            os.startfile(path, **({"cwd": str(path.parent)} if sys.version_info >= (3, 10) else {}))
+        except OSError as e:
+            if getattr(e, "winerror", None) != 1223:    # the user said no to Windows' own question
+                raise AppError(f"Windows couldn't open the launcher: {e.strerror or e}") from None
+        finally:
+            os.environ.update(kept)
+            if FROZEN:
+                ctypes.windll.kernel32.SetDllDirectoryW(ctypes.c_wchar_p(sys._MEIPASS))
+        return
+    command = [str(path)]
+    if path.suffix.lower() == ".exe":
+        if not (wine := shutil.which("wine")):
+            raise AppError("Wine isn't installed, so the app can't open a Windows launcher. If you start it with "
+                           "Steam, put its address in Settings, such as steam://rungameid/123.")
+        command.insert(0, wine)
+    env = outside_env()
+    for name in ("TCL_LIBRARY", "TK_LIBRARY", "APPDIR", "APPIMAGE", "ARGV0", "OWD"):
+        env.pop(name, None)
+    try:
+        subprocess.Popen(command, cwd=path.parent, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        raise AppError(f"Couldn't open the launcher: {e.strerror or e}") from None
+
+
+def drop_library():
+    """The folder with tkdnd, which lets files be dropped on the window. From source it's optional."""
+    here = Path(getattr(sys, "_MEIPASS", PROGRAM.parent / "build")) / "tkdnd"
+    if here.is_dir():
+        return here
+    try:
+        import tkinter
+        import tkinterdnd2
+    except ImportError:
+        return None
+    if platform.machine().lower() not in ("amd64", "x86_64"):
+        return None
+    name = ("win" if WINDOWS else "linux") + "-x64" + ("-tcl9" if tkinter.TkVersion >= 9 else "")
+    return Path(tkinterdnd2.__file__).parent / "tkdnd" / name
+
+
 # ------------------------------------------------------- Linux desktop ----
 
 def folder_commands(title, start, window):
@@ -2906,6 +3232,16 @@ def file_commands(title, start, window):
     commands = [["kdialog", "--title", title, "--attach", str(window), "--multiple", "--separate-output",
                  "--getopenfilename", start],
                 ["zenity", "--file-selection", "--multiple", "--separator", "\n", "--title", title,
+                 "--filename", start]]
+    if "KDE" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":"):
+        commands.reverse()
+    return [c for c in commands if shutil.which(c[0])]
+
+
+def save_commands(title, start, window):
+    """The same for choosing where to save a file."""
+    commands = [["kdialog", "--title", title, "--attach", str(window), "--getsavefilename", start],
+                ["zenity", "--file-selection", "--save", "--confirm-overwrite", "--title", title,
                  "--filename", start]]
     if "KDE" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":"):
         commands.reverse()
@@ -3069,6 +3405,16 @@ def run_gui(engine):
                 return files
         return list(filedialog.askopenfilenames(parent=parent, title=title, initialdir=start or None))
 
+    def pick_save(parent, title, name):
+        """Where to save a file, or "" if cancelled."""
+        start = str((Path.home() / "Downloads" if (Path.home() / "Downloads").is_dir() else Path.home()) / name)
+        picked = None if WINDOWS else run_picker(parent, save_commands(title, start, parent.winfo_id()))
+        if picked is None:
+            picked = filedialog.asksaveasfilename(
+                parent=parent, title=title, initialdir=str(Path(start).parent), initialfile=name,
+                defaultextension=".json", filetypes=[("Mod list", "*.json")])
+        return picked if not picked or picked.lower().endswith(".json") else picked + ".json"
+
     s = ttk.Style(root)
     s.theme_use("clam")
     s.configure(".", background=BG, foreground=TEXT, font=font, bordercolor=LINE, darkcolor=PANEL,
@@ -3102,6 +3448,9 @@ def run_gui(engine):
     for prefix, bg in (("", BG), ("Card.", PANEL)):
         button_style(prefix + "TButton", bg, prefix + "Soft.bg")
         button_style(prefix + "Main.TButton", bg, prefix + "Main.bg", foreground="#2b0817", font=bold)
+    for name, main in (("Tool.TButton", ""), ("Main.Tool.TButton", "Main.")):       # tighter, for under the list
+        button_style(name, PANEL, f"Card.{main or 'Soft.'}bg", **(dict(foreground="#2b0817", font=bold) if main else {}))
+        s.configure(name, padding=(int(10 * k), int(7 * k)), width=0)
     s.layout("Card.TFrame", [("Card.bg", {"sticky": "nsew"})])
     s.configure("Card.TFrame", background=BG)
     s.configure("Inner.TFrame", background=PANEL)
@@ -3220,7 +3569,7 @@ def run_gui(engine):
                 elif ev[0] == "app":
                     app_update[0] = ev[1]
                     app_btn.configure(text=f"Update app to {ev[1]['label']}")
-                    app_btn.pack(side="right")
+                    app_btn.pack(side="right", padx=int(8 * k))
                 elif ev[0] == "progress":
                     show_progress(ev[1] / ev[2] if ev[2] else 0)
                 else:
@@ -3261,6 +3610,7 @@ def run_gui(engine):
     ttk.Button(top, text="Settings", command=lambda: settings_dialog()).pack(side="right")
     scan_btn = ttk.Button(top, text="Find installed mods", command=lambda: scan())
     scan_btn.pack(side="right", padx=int(8 * k))
+    ttk.Button(top, text="Play", style="Main.TButton", command=lambda: play()).pack(side="right")
     app_btn = ttk.Button(top, style="Main.TButton", command=lambda: settings_dialog("About"))     # shown when there's an update
 
     addbar = ttk.Frame(root, padding=(side_pad, 0, side_pad, int(14 * k)))
@@ -3317,6 +3667,8 @@ def run_gui(engine):
     tree.tag_configure("off", foreground=MUTED)
     scroll = ttk.Scrollbar(upper, command=tree.yview)
     tree.configure(yscrollcommand=scroll.set)
+    tools = ttk.Frame(upper, style="Inner.TFrame")
+    tools.pack(side="bottom", fill="x", padx=int(4 * k), pady=(int(8 * k), int(2 * k)))
     scroll.pack(side="right", fill="y")
     tree.pack(fill="both", expand=True)
 
@@ -3391,6 +3743,15 @@ def run_gui(engine):
         sel = tree.selection()
         return sel[0] if sel and sel[0] in engine.mods else None
 
+    def add_tool(text, command):
+        b = ttk.Button(tools, text=text, style="Tool.TButton", command=command)
+        b.pack(side="left", padx=(0, int(6 * k)))
+        return b
+    pause_btn = add_tool("Turn all off", lambda: pause_or_resume())
+    profile_btn = add_tool("Profiles", lambda: profiles_dialog())
+    hunt_btn = add_tool("Find broken mod", lambda: hunt_dialog())
+    share_btn = add_tool("Share", lambda: share_menu())
+
     def show_notes():
         repo = selected()
         m = engine.mods.get(repo) if repo else None
@@ -3400,7 +3761,7 @@ def run_gui(engine):
             state_text.set("")
             write_notes(render_notes(
                 "Paste a mod's GitHub link at the top and press **Add mod**, or press **Add from PC** for one you "
-                "downloaded yourself.\n\nAlready have mods? Press "
+                "downloaded yourself. You can also drop files on this window.\n\nAlready have mods? Press "
                 "**Find installed mods** and they'll be picked up from your launcher's folder."))
             return
         latest, inst = m["latest"], m["installed"]
@@ -3461,7 +3822,8 @@ def run_gui(engine):
         refresh_buttons()
 
     def refresh_buttons():
-        repo, idle = selected(), busy["n"] == 0
+        hunting = bool(engine.settings.get("hunt"))
+        repo, idle = selected(), busy["n"] == 0 and not hunting
         m = engine.mods.get(repo) if repo else None
         inst = m and m["installed"]
         code = engine.status(repo)[0] if m else None
@@ -3481,6 +3843,15 @@ def run_gui(engine):
         waiting = [r for r in engine.mods if engine.status(r)[0] == "update"]
         update_all_btn.configure(text=f"Update all ({len(waiting)})" if waiting else "Update all")
         update_all_btn.state(["!disabled" if idle and waiting else "disabled"])
+        off, on = engine.paused(), engine.active()
+        pause_btn.configure(text="Turn back on" if off else "Turn all off")
+        pause_btn.state(["!disabled" if idle and (off or on) else "disabled"])
+        name = engine.current_profile()
+        profile_btn.configure(text="Profile: " + (name if len(name) < 13 else name[:10].strip() + "...") if name else "Profiles")
+        profile_btn.state(["!disabled" if idle and (on or off or engine.profiles()) else "disabled"])
+        hunt_btn.configure(text="Continue search" if hunting else "Find broken mod",
+                           style="Main.Tool.TButton" if hunting else "Tool.TButton")
+        hunt_btn.state(["!disabled" if not busy["n"] and (hunting or on or off) else "disabled"])
 
     # actions
     def check_app():
@@ -3518,7 +3889,10 @@ def run_gui(engine):
         if busy["n"]:
             messagebox.showinfo(APP, "The app is still working on something else:\n\n"
                                      f"{status.get() or 'Please wait.'}\n\nTry again when it's done.", parent=root)
-        return bool(busy["n"])
+        elif engine.settings.get("hunt"):
+            messagebox.showinfo(APP, "You're looking for a broken mod, so your mods can't change right now.\n\n"
+                                     "Press Continue search to finish or stop that first.", parent=root)
+        return bool(busy["n"] or engine.settings.get("hunt"))
 
     def add_repo():
         if still_busy():
@@ -3927,9 +4301,9 @@ def run_gui(engine):
         if path and Path(path).is_dir():
             open_outside(path)
 
-    def update_all():
+    def update_all(ask=True):
         repos = [r for r in engine.mods if engine.status(r)[0] == "update"]
-        if not messagebox.askokcancel(APP, f"Update {len(repos)} mod(s)?\n\n" + "\n".join(repos), parent=root):
+        if ask and not messagebox.askokcancel(APP, f"Update {len(repos)} mod(s)?\n\n" + "\n".join(repos), parent=root):
             return
 
         def work():
@@ -4029,6 +4403,520 @@ def run_gui(engine):
         buttons[name] = ttk.Button(acts, text=label, command=cmd,
                                    style="Card.Main.TButton" if name == "install" else "Card.TButton")
         buttons[name].pack(side="left", padx=(0, 8))
+
+    # many mods at once
+    def trouble(problems):
+        return "\n\n".join(f"{title_of(r)}: {text}" for r, text in list(problems.items())[:6]) + (
+            f"\n\nand {len(problems) - 6} more" if len(problems) > 6 else "")
+
+    def pause_or_resume():
+        if still_busy():
+            return
+        back, count = bool(engine.paused()), len(engine.paused() or engine.active())
+
+        def done(problems):
+            refresh()
+            count_done = f"{count - len(problems)} mod{'s' * (count - len(problems) != 1)}"
+            say(f"Turned {count_done} back on." if back else
+                f"Turned off {count_done}. Press Turn back on to get them back.")
+            if problems and messagebox.askretrycancel(
+                    APP, f"These couldn't be turned {'back on' if back else 'off'}. If the game is open, close it "
+                         f"and press Retry.\n\n{trouble(problems)}", parent=root):
+                run()
+
+        def run():
+            say("Turning your mods back on..." if back else "Turning all mods off...")
+            background(engine.resume if back else engine.pause, done)
+        run()
+
+    def switch_profile(name):
+        def done(problems):
+            refresh()
+            if not problems:
+                say("Switched profiles.")
+                return
+            if messagebox.askretrycancel(APP, "These mods couldn't be switched. If the game is open, close it and press "
+                                              "Retry. Press Cancel to go back to how it was.\n\n"
+                                              + trouble(problems), parent=root):
+                switch_profile(name)
+            else:
+                undo_switch()
+        say("Switching profiles...")
+        background(lambda: engine.use_profile(name), done)
+
+    def undo_switch():
+        def done(problems):
+            refresh()
+            say("" if problems else "Your mods are back to how they were.")
+            if problems and messagebox.askretrycancel(APP, "These mods couldn't be put back. Close the game and press "
+                                                           "Retry.\n\n" + trouble(problems), parent=root):
+                undo_switch()
+        background(engine.undo_profile, done)
+
+    def offer_unfinished():
+        """The app was closed, or crashed, while it was switching profiles."""
+        name = engine.settings["switching"]["name"]
+        if name in engine.profiles() and messagebox.askyesno(
+                APP, f"Switching to the profile {name} didn't finish last time.\n\nFinish it now? Choose No to go "
+                     "back to the mods you had on before.", parent=root):
+            switch_profile(name)
+        else:
+            undo_switch()
+
+    def profiles_dialog():
+        if still_busy():
+            return
+        if engine.paused():
+            messagebox.showinfo(APP, "All your mods are off right now. Picking a profile turns on the mods in it. To "
+                                     "save a new one, press Turn back on first.", parent=root)
+        d, f = dialog("Profiles")
+        ttk.Label(f, text="Profiles", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=int(480 * k),
+                  text="A profile remembers which mods are on. Using one turns those on and all your other mods "
+                       "off.").pack(anchor="w", pady=(2, 10))
+        t = ttk.Treeview(f, columns=("mods",), show="tree headings", height=6, selectmode="browse")
+        for c, label, width in (("#0", "Name", 280), ("mods", "Mods", 200)):
+            t.heading(c, text=label, anchor="w")
+            t.column(c, width=int(width * k), anchor="w")
+        t.pack(fill="x")
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(10, 0))
+        names, info = [], tk.StringVar()
+
+        def chosen():
+            return names[int(t.selection()[0])] if t.selection() else None
+
+        def fill(select=None):
+            names[:] = sorted(engine.profiles(), key=str.lower)
+            t.delete(*t.get_children())
+            here = engine.current_profile()
+            for i, name in enumerate(names):
+                count = len(engine.profile_mods(name))
+                t.insert("", "end", iid=str(i), text=name,
+                         values=(f"{count} mod{'s' * (count != 1)}" + (", in use now" if name == here else ""),))
+            if names:
+                t.selection_set(str(names.index(select) if select in names else 0))
+            for b in (use, over, drop):
+                b.state(["!disabled" if names else "disabled"])
+            refresh_buttons()
+
+        def use_it(_=None):
+            if name := chosen():
+                d.destroy()
+                switch_profile(name)
+
+        def save(name):
+            try:
+                fill(engine.save_profile(name))
+                info.set(f"Saved with the {len(engine.active())} mods that are on now.")
+                box.delete(0, "end")
+            except AppError as e:
+                info.set(str(e))
+
+        def save_over():
+            if messagebox.askokcancel(APP, f"Replace the mods in {chosen()} with the ones that are on now?", parent=d):
+                save(chosen())
+
+        def save_new():
+            name = " ".join(box.get().split())[:40]
+            if name.lower() in map(str.lower, names):
+                info.set("There's already a profile with that name.")
+            else:
+                save(name)
+
+        def delete():
+            if messagebox.askokcancel(APP, f"Delete the profile {chosen()}?\n\nYour mods stay as they are.", parent=d):
+                engine.delete_profile(chosen())
+                fill()
+        use = ttk.Button(row, text="Use this profile", style="Main.TButton", command=use_it)
+        use.pack(side="left")
+        over = ttk.Button(row, text="Save current mods to it", command=save_over)
+        over.pack(side="left", padx=8)
+        drop = ttk.Button(row, text="Delete", command=delete)
+        drop.pack(side="left")
+        ttk.Label(f, text="New profile from the mods that are on now").pack(anchor="w", pady=(18, 4))
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+        box = ttk.Entry(row, font=font)
+        box.pack(side="left", fill="x", expand=True)
+        box.bind("<Return>", lambda e: save_new())
+        ttk.Button(row, text="Save", command=save_new).pack(side="left", padx=(8, 0))
+        ttk.Label(f, textvariable=info, style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
+        ttk.Button(f, text="Close", command=d.destroy).pack(anchor="e", pady=(6, 0))
+        t.bind("<Double-1>", lambda e: t.identify_row(e.y) and use_it())
+        fill(engine.current_profile())
+        if not names:
+            root.after(200, lambda: box.winfo_exists() and box.focus_set())
+        run_dialog(d)
+
+    def checklist(parent, rows, columns, height=8):
+        """A list with boxes to tick. rows: (key, text, note, ticked or None if it can't be). Returns the
+        ticked keys, which stay up to date."""
+        ticked = {key for key, _, _, on in rows if on}
+        table = ttk.Frame(parent)
+        table.pack(fill="both", pady=(0, 10))
+        t = ttk.Treeview(table, columns=("note",), show="tree headings", height=min(max(len(rows), 3), height),
+                         selectmode="browse")
+        for c, label, width in zip(("#0", "note"), columns, (330, 190)):
+            t.heading(c, text=label, anchor="w")
+            t.column(c, width=int(width * k), anchor="w")
+        t.tag_configure("dim", foreground=DIM)
+        side = ttk.Scrollbar(table, command=t.yview)
+        t.configure(yscrollcommand=side.set)
+        side.pack(side="right", fill="y")
+        t.pack(fill="both")
+        for i, (key, text, note, on) in enumerate(rows):
+            t.insert("", "end", iid=str(i), text="  " + text, values=(note,), tags=("dim",) if on is None else (),
+                     image=pictures["Check1" if on else "Check"])
+
+        def flip(i):
+            key, _, _, on = rows[int(i)]
+            if on is not None:
+                ticked.symmetric_difference_update({key})
+                t.item(i, image=pictures["Check1" if key in ticked else "Check"])
+                t.event_generate("<<Ticked>>")
+        t.bind("<Button-1>", lambda e: t.identify_row(e.y) and flip(t.identify_row(e.y)))
+        t.bind("<space>", lambda e: t.selection() and flip(t.selection()[0]))
+        return ticked, t
+
+    # finding a broken mod
+    def hunt_dialog():
+        """Start looking, or go on where it was left."""
+        if busy["n"]:
+            still_busy()
+            return
+        if not engine.settings.get("hunt") and engine.paused():
+            messagebox.showinfo(APP, "Press Turn back on first, so the app can test the mods you play with.", parent=root)
+            return
+        d, outer = dialog("Find the broken mod")
+        page = [None]
+        wide = int(500 * k)
+
+        def fresh(title, *texts):
+            """A new page in the same window."""
+            if page[0]:
+                page[0].destroy()
+            page[0] = f = ttk.Frame(outer)
+            f.pack(fill="both", expand=True)
+            tk.Frame(f, bg=BG, width=wide, height=1).pack()
+            ttk.Label(f, text=title, style="Title.TLabel").pack(anchor="w")
+            for text in texts:
+                ttk.Label(f, text=text, justify="left", wraplength=wide).pack(anchor="w", pady=(6, 0))
+            return f
+
+        def bottom(f, *right):
+            row = ttk.Frame(f)
+            row.pack(fill="x", pady=(18, 0))
+            for i, (text, command) in enumerate(right):
+                ttk.Button(row, text=text, command=command, style="TButton" if i else "Main.TButton").pack(
+                    side="right", padx=(8, 0))
+            return row
+
+        def intro():
+            on = engine.active()
+            f = fresh("Find the broken mod", "Use this when the game crashes or something is broken, and you don't know "
+                      "which mod does it. The app turns some of your mods off, you try the game, and you tell the app "
+                      "whether it's fixed. After a few rounds it knows which mod it is.",
+                      "Tick the mods that should stay on the whole time. Loaders are already ticked, because other mods "
+                      "don't run without them.")
+            tk.Frame(f, bg=BG, height=px(10)).pack()
+            keep, _ = checklist(f, [(r, title_of(r), "Loader" if engine.is_loader(r) else "", engine.is_loader(r))
+                                    for r in sorted(on, key=lambda r: (not engine.is_loader(r), title_of(r).lower()))],
+                                ("Keep on", ""))
+
+            def start():
+                try:
+                    engine.hunt_start(keep)
+                except AppError as e:
+                    messagebox.showinfo(APP, str(e), parent=d)
+                    return
+                apply()
+            bottom(f, ("Start", start), ("Cancel", d.destroy))
+
+        def switching(work, then):
+            """Change the mods, then go on. Offers another try when the game was still open."""
+            fresh("Find the broken mod", "Switching mods...")
+
+            def done(problems):
+                refresh()
+                if not d.winfo_exists():
+                    return
+                if not problems:
+                    then()
+                    return
+                f = fresh("Some mods couldn't be switched", "Close the game, then try again.", trouble(problems))
+                bottom(f, ("Try again", lambda: switching(work, then)), ("Later", d.destroy))
+            background(work, done)
+
+        def apply():
+            switching(engine.hunt_apply, test)
+
+        def answer(broken):
+            engine.hunt_answer(broken)
+            apply()
+
+        def leave(keep_off):
+            def finished():
+                d.destroy()
+                say("The broken mod is off, and your other mods are back on." if keep_off else
+                    "Your mods are back to how they were.")
+            switching(lambda: engine.hunt_end(keep_off), finished)
+
+        def test():
+            h = engine.settings["hunt"]
+            on, names = engine.hunt_wanted(), lambda repos: ", ".join(map(title_of, repos[:12])) + (
+                f" and {len(repos) - 12} more" if len(repos) > 12 else "")
+            if h["step"] == "done":
+                many = len(h["found"]) > 1
+                f = fresh("Found it" if not many else "Found them", "The problem comes from " + names(h["found"]) + ".",
+                          "Everything works without " + ("them" if many else "it") + ". Check whether the author has a newer "
+                          "version or knows about the problem. If you keep " + ("them" if many else "it")
+                          + " off, your other mods are turned back on.")
+                bottom(f, (f"Keep {'them' if many else 'it'} off", lambda: leave(True)),
+                       ("Turn everything back on", lambda: leave(False)))
+                return
+            if h["step"] == "kept":
+                kept = [r for r in h["on"] if r not in h["order"]]
+                f = fresh("It isn't one of those mods", "The problem is still there with all of them off."
+                          + (f" These stayed on, so it could be one of them: {names(kept)}." if kept else ""),
+                          "It can also come from a game or launcher update, or from mods that aren't on your list. Find "
+                          "installed mods can add those.")
+                row = bottom(f, ("Put my mods back", lambda: leave(False)))
+                ttk.Button(row, text="Back", command=back).pack(side="left")
+                return
+            left = engine.hunt_left()
+            f = fresh(f"Test {len(h['past']) + 1}", f"{len(on)} of your {len(h['on'])} mods are on for this test"
+                      + (f": {names(on)}." if on else "."),
+                      "Open the game and do what made it crash or break. Then close the game and say what happened.",
+                      f"About {left} test{'s' * (left != 1)} to go, with this one." if left > 1 else "This should be the last test.")
+            row = ttk.Frame(f)
+            row.pack(fill="x", pady=(16, 0))
+            ttk.Button(row, text="Still broken", style="Main.TButton", command=lambda: answer(True)).pack(side="left")
+            ttk.Button(row, text="It works now", style="Main.TButton", command=lambda: answer(False)).pack(
+                side="left", padx=8)
+            ttk.Button(row, text="Open the launcher", command=lambda: open_launcher(d)).pack(side="right")
+            row = ttk.Frame(f)
+            row.pack(fill="x", pady=(18, 0))
+            if h["past"]:
+                ttk.Button(row, text="Undo last answer", command=back).pack(side="left")
+            ttk.Button(row, text="Continue later", command=d.destroy).pack(side="right")
+            ttk.Button(row, text="Stop and put my mods back", command=lambda: leave(False)).pack(side="right", padx=8)
+
+        def back():
+            engine.hunt_back()
+            apply()
+        if engine.settings.get("hunt"):
+            root.after(50, apply)
+            fresh("Find the broken mod", "Switching mods...")
+        else:
+            intro()
+        run_dialog(d)
+        refresh()
+        if engine.settings.get("hunt"):
+            say("Still looking for the broken mod, so some mods are off. Press Continue search to go on.")
+
+    # sharing
+    def share_menu():
+        menu = tk.Menu(root, tearoff=0, bg=FIELD, fg=TEXT, activebackground=SEL, activeforeground=TEXT,
+                       disabledforeground=DIM, bd=0, font=font)
+        menu.add_command(label="Share my mod list", command=share_list,
+                         state="normal" if any(m["installed"] for m in engine.mods.values()) else "disabled")
+        menu.add_command(label="Open a mod list", command=lambda: still_busy() or open_list(
+            (pick_files(root, "Choose a mod list", last_place[0]) or [None])[0]))
+        menu.tk_popup(share_btn.winfo_rootx(), share_btn.winfo_rooty() + share_btn.winfo_height() + int(4 * k))
+
+    def share_list():
+        if still_busy():
+            return
+
+        def show(found):
+            public, left = found
+            say("")
+            if not public:
+                messagebox.showinfo(APP, "None of your mods can be shared:\n\n" + "\n".join(
+                    f"{title_of(r)}: {why}" for r, why in list(left.items())[:12]), parent=root)
+                return
+            on = {r for r in public if engine.mods[r]["enabled"] or r in engine.paused()}
+            d, f = dialog("Share your mod list")
+            ttk.Label(f, text="Share your mod list", style="Title.TLabel").pack(anchor="w")
+            ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=int(520 * k),
+                      text="Saves a small file you can send to a friend. They open it with Share, or drop it on the "
+                           "app's window, and get the newest version of each mod from GitHub. The file only holds the mods' "
+                           "GitHub names and which download you use.").pack(anchor="w", pady=(2, 10))
+            ticked, _ = checklist(f, [(r, r, "" if r in on else "Off right now", r in on)
+                                      for r in sorted(public, key=str.lower)], ("Mod", ""))
+            if left:
+                ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=int(520 * k),
+                          text="Left out:\n" + "\n".join(f"{title_of(r)} ({why})" for r, why in list(left.items())[:6])
+                               + (f"\nand {len(left) - 6} more" if len(left) > 6 else "")).pack(anchor="w")
+
+            def save():
+                if not ticked:
+                    messagebox.showinfo(APP, "Tick at least one mod.", parent=d)
+                    return
+                if not (path := pick_save(d, "Save your mod list", "my-gta6-mods.json")):
+                    return
+                try:
+                    engine.write_list(path, sorted(ticked, key=str.lower))
+                except AppError as e:
+                    messagebox.showerror(APP, str(e), parent=d)
+                    return
+                d.destroy()
+                say(f"Saved {Path(path).name} with {len(ticked)} mod{'s' * (len(ticked) != 1)}.")
+                open_path(Path(path).parent)
+            ok_cancel(d, f, "Save", save)
+            run_dialog(d)
+        say("Checking which mods can be shared...")
+        background(engine.shareable, lambda found: root.after(10, lambda: show(found)))
+
+    def open_list(path):
+        if not path or still_busy():
+            return
+        if not engine.settings["game"]:
+            messagebox.showinfo(APP, "Choose your launcher's folder first.", parent=root)
+            settings_dialog()
+            return
+        try:
+            items = read_list(path)
+        except AppError as e:
+            messagebox.showerror(APP, str(e), parent=root)
+            return
+        last_place[0] = str(Path(path).parent)
+        have = {r.lower() for r, m in engine.mods.items() if m["installed"]}
+        d, f = dialog("Mods in this list")
+        ttk.Label(f, text="Mods in this list", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=int(520 * k),
+                  text="Nothing has been downloaded yet. Mods can do anything a program can, so only install ones you "
+                       "trust. You'll get the newest version of each.").pack(anchor="w", pady=(2, 10))
+        ticked, t = checklist(f, [(x["repo"], x["repo"], "Already installed" if x["repo"].lower() in have else "",
+                                   None if x["repo"].lower() in have else True) for x in items], ("Mod", ""), 10)
+
+        def look():
+            if t.selection():
+                open_outside("https://github.com/" + items[int(t.selection()[0])]["repo"])
+
+        def go():
+            wanted = [x for x in items if x["repo"] in ticked]
+            d.destroy()
+
+            def done(result):
+                good, bad = result
+                refresh()
+                say(f"Installed {len(good)} of {len(wanted)} mods from the list.")
+                if bad:
+                    messagebox.showwarning(APP, "These weren't installed. The ones on your list can be installed from "
+                                                "there.\n\n" + trouble(bad), parent=root)
+            background(lambda: engine.install_list(wanted, lambda text: events.put(("say", text)), progress), done)
+
+        def count(_=None):
+            button.configure(text=f"Install {len(ticked)} mod{'s' * (len(ticked) != 1)}")
+            button.state(["!disabled" if ticked else "disabled"])
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Button(row, text="Open on GitHub", command=look).pack(side="left")
+        button = ttk.Button(row, style="Main.TButton", command=go)
+        button.pack(side="right")
+        ttk.Button(row, text="Cancel", command=d.destroy).pack(side="right", padx=8)
+        t.bind("<<Ticked>>", count)
+        count()
+        run_dialog(d)
+
+    # playing
+    def open_launcher(parent=root):
+        """Open the launcher, asking once which program it is."""
+        st = engine.settings
+        if not st["launcher"]:
+            found = find_launcher(engine)
+            if found and messagebox.askyesno(APP, f"Is this your launcher?\n\n{found}\n\nPlay will open it from now on. "
+                                                  "You can change it in Settings.", parent=parent):
+                st["launcher"] = found
+            else:
+                if not found:
+                    messagebox.showinfo(APP, "Choose the program you start the game with. Play will open it from now on.",
+                                        parent=parent)
+                picked = pick_files(parent, "Choose your launcher", st["game"])
+                if len(picked) != 1:
+                    return
+                st["launcher"] = os.path.normpath(picked[0])
+            engine.save()
+        try:
+            start_launcher(st["launcher"])
+            say("Opening your launcher...")
+        except AppError as e:
+            messagebox.showerror(APP, str(e), parent=parent)
+
+    def play():
+        if busy["n"]:
+            still_busy()
+            return
+        waiting = [r for r in engine.mods if engine.mods[r]["enabled"] and engine.status(r)[0] == "update"]
+        if waiting and not engine.settings.get("hunt"):
+            answer = messagebox.askyesnocancel(
+                APP, f"{len(waiting)} mod{'s have updates' if len(waiting) != 1 else ' has an update'} waiting:\n\n"
+                + "\n".join(map(title_of, waiting[:10])) + (f"\nand {len(waiting) - 10} more" if len(waiting) > 10 else "")
+                + "\n\nUpdate first? Choose No to play now.", parent=root)
+            if answer is None:
+                return
+            if answer:
+                update_all(ask=False)
+                return
+        open_launcher()
+
+    # dropping files on the window
+    drops = []
+
+    def next_drop():
+        """Add dropped mods one after the other, each when the one before is done."""
+        if drops and not busy["n"] and not root.grab_current():
+            add_local(drops.pop(0))
+        if drops:
+            root.after(300, next_drop)
+
+    def dropped(paths):
+        paths = [p for p in paths if os.path.exists(p)]
+        if not paths or drops or root.grab_current() or still_busy():
+            return
+        if len(paths) == 1 and paths[0].lower().endswith(".json"):
+            open_list(paths[0])
+            return
+        if not engine.settings["game"]:
+            messagebox.showinfo(APP, "Choose your launcher's folder first.", parent=root)
+            settings_dialog()
+            return
+        # Several packed mods or folders are a mod each. Loose files belong together.
+        apart = len(paths) > 1 and all(os.path.isdir(p) or is_packed(p) for p in paths) \
+            and not first_part([Path(p) for p in paths])
+        drops[:] = [[p] for p in paths] if apart else [paths]
+        next_drop()
+
+    def allow_drops():
+        """Without tkdnd the window works as before, only without this."""
+        before, hint_text = [""], "Drop it to add it."
+
+        def drop(data):
+            over(False)
+            paths = root.tk.splitlist(data)
+            root.after(50, lambda: dropped(paths))      # after(), so the file manager doesn't have to wait
+            return "copy"
+
+        def over(on):
+            if on and not busy["n"]:
+                before[0] = status.get()
+                status.set(hint_text)
+            elif status.get() == hint_text:
+                status.set(before[0])
+            return "copy"
+        try:
+            if not (place := drop_library()):
+                return
+            root.tk.call("lappend", "auto_path", str(place))
+            root.tk.call("package", "require", "tkdnd")
+            root.tk.call("tkdnd::drop_target", "register", root, "DND_Files")
+            for event, fn, extra in (("Drop:DND_Files", drop, " %D"), ("DropEnter", lambda: over(True), ""),
+                                     ("DropLeave", lambda: over(False), "")):
+                root.tk.call("bind", root, f"<<{event}>>", root.register(fn) + extra)
+        except tk.TclError as e:
+            LOG.info("Dropping files isn't available: %s", e)
 
     # dialogs
     def dialog(title):
@@ -4421,8 +5309,8 @@ def run_gui(engine):
     def general_page(d, f):
         st = engine.settings
         start = tk.BooleanVar(value=st["check_on_start"])
-        game, dll, plug, scr, loader = (tk.StringVar(value=st[x]) for x in (
-            "game", "dlls", "plugins", "scripts", "loader"))
+        game, dll, plug, scr, loader, launcher = (tk.StringVar(value=st[x]) for x in (
+            "game", "dlls", "plugins", "scripts", "loader", "launcher"))
         ttk.Label(f, text="Root folder (your launcher's main folder)").pack(anchor="w")
         row = ttk.Frame(f)
         row.pack(fill="x", pady=(2, 12))
@@ -4443,14 +5331,29 @@ def run_gui(engine):
         for label, in_bin in (("root/mods (VODKA)", False), ("root/bin/mods (Larp)", True)):
             ttk.Button(styles, text=label, command=lambda b=in_bin: use_style(
                 style_folders(expand(game.get()), b))).pack(side="left", padx=(0, 8))
-        for label, var in ((".dll mods and file replacements go in", dll), (".asi plugins go in", plug),
-                           ("Lua and Luau scripts go in", scr),
-                           ("Loader files like dinput8.dll go in (. means the root folder)", loader)):
-            ttk.Label(f, text=label).pack(anchor="w")
-            ttk.Entry(f, textvariable=var, font=font).pack(fill="x", ipady=3, pady=(2, 10))
+        grid = ttk.Frame(f)
+        grid.pack(fill="x")
+        for i, (label, var) in enumerate(((".dll mods and file replacements go in", dll), (".asi plugins go in", plug),
+                                          ("Lua and Luau scripts go in", scr),
+                                          ("Loader files like dinput8.dll go in", loader))):
+            grid.columnconfigure(i % 2, weight=1, uniform="half")
+            side = (0, 6) if i % 2 == 0 else (6, 0)
+            ttk.Label(grid, text=label).grid(row=i // 2 * 2, column=i % 2, sticky="w", padx=side)
+            ttk.Entry(grid, textvariable=var, font=font).grid(row=i // 2 * 2 + 1, column=i % 2, sticky="ew",
+                                                              ipady=3, padx=side, pady=(2, 10))
         ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=int(520 * k),
                   text="The style is picked for you when you browse to a folder. Use names inside the root "
-                       "folder, or full paths.").pack(anchor="w")
+                       "folder, or full paths. A single . means the root folder itself.").pack(anchor="w")
+        ttk.Label(f, text="Launcher that Play opens (a program, or an address like steam://rungameid/123)").pack(
+            anchor="w", pady=(12, 0))
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(2, 0))
+        ttk.Entry(row, textvariable=launcher, font=font).pack(side="left", fill="x", expand=True, ipady=3)
+
+        def find_program():
+            if picked := pick_files(d, "Choose your launcher", game.get()):
+                launcher.set(os.path.normpath(picked[0]))
+        ttk.Button(row, text="Browse", command=find_program).pack(side="left", padx=(8, 0))
         ttk.Checkbutton(f, text="Check for mod and app updates automatically", variable=start).pack(
             anchor="w", pady=(12, 0))
         ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=int(520 * k),
@@ -4498,7 +5401,7 @@ def run_gui(engine):
                 messagebox.showerror(APP, "That folder doesn't exist.", parent=d)
                 return
             fresh = game.get().strip() and game.get().strip() != st["game"]
-            st.update(game=game.get().strip(), plugins=plug.get().strip() or "plugins",
+            st.update(launcher=launcher.get().strip(), game=game.get().strip(), plugins=plug.get().strip() or "plugins",
                       scripts=scr.get().strip() or "scripts",
                       dlls=dll.get().strip() or "mods", loader=loader.get().strip() or ".", check_on_start=start.get(),
                       style_checked=True)
@@ -4746,15 +5649,21 @@ def run_gui(engine):
         root.after(100, first_run)
     else:
         def begin():
-            offer_move()
+            if engine.settings.get("switching"):
+                offer_unfinished()
+            elif not engine.settings.get("hunt"):
+                offer_move()
             if engine.settings["check_on_start"]:
                 check_all()
+            if engine.settings.get("hunt"):
+                hunt_dialog()
         root.after(300, begin)
     if engine.settings["check_on_start"]:
         checked["at"] = time.time()
         root.after(600, check_app)
     root.after(60_000, every_minute)
     root.after(5000, clear_old_updates)
+    allow_drops()
     root.mainloop()
 
 

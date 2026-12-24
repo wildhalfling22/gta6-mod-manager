@@ -33,7 +33,7 @@ if errorlevel 1 goto failed
 echo Building the app...
 "%VPY%" build_files.py build
 if errorlevel 1 goto failed
-"%VPY%" -m PyInstaller --noconfirm --clean --log-level WARN --onefile --windowed --name GTA6ModManager --icon "%CD%\build\icon.ico" --version-file "%CD%\build\version.txt" --add-data "%CD%\build\7zip;7zip" --distpath dist --workpath build --specpath build gta6_mod_manager.pyw
+"%VPY%" -m PyInstaller --noconfirm --clean --log-level WARN --onefile --windowed --name GTA6ModManager --icon "%CD%\build\icon.ico" --version-file "%CD%\build\version.txt" --add-data "%CD%\build\7zip;7zip" --add-data "%CD%\build\tkdnd;tkdnd" --distpath dist --workpath build --specpath build gta6_mod_manager.pyw
 if errorlevel 1 goto failed
 
 echo.

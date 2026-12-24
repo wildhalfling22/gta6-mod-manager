@@ -13,10 +13,16 @@ A desktop app for Windows and Linux that finds, installs and updates GTA 6 mods 
 - Update a mod by hand if you prefer. The app compares its files with the mod's releases and notices the new version by itself.
 - Skip an update you don't want, and bring it back later if you change your mind.
 - Sort files into the launcher's root, `mods`, `plugins` and `scripts` folders, including launchers that use `bin/mods` and similar. You can choose where each file goes.
+- Turn all mods off with one button and back on again. Mods that were off before stay off.
+- Save sets of mods as profiles and switch between them.
+- Find the mod that crashes your game. The app turns off part of your mods at a time and asks whether it's fixed.
+- Share your mod list as a small file, so a friend can install the same GitHub mods.
+- Start your launcher with **Play**, which tells you first if mods have updates.
+- Drop files on the window to add them.
 - Read each mod's release notes in the app.
 - Update the app itself with one click when there's a new release.
 
-The app only copies files. It never runs anything it downloads, apart from its own updates.
+The app only copies files. It never runs anything it downloads, apart from its own updates. **Play** only opens the launcher you picked.
 
 ![The window that lists mods you already have and whether they need updates](docs/find-mods.png)
 
@@ -31,7 +37,7 @@ Both Linux downloads are for 64-bit Intel and AMD PCs.
 
 ## Run from source
 
-You need Python 3.9 or newer with Tk. There is nothing else to install.
+You need Python 3.9 or newer with Tk. There is nothing else to install. To also drop files on the window, install `tkinterdnd2` with pip.
 
     python gta6_mod_manager.pyw
 
@@ -77,3 +83,5 @@ You can also [write one yourself](../../issues/new/choose). Never paste your Git
 [MIT](LICENSE). This project isn't affiliated with Rockstar Games.
 
 The downloads include [7-Zip](https://github.com/ip7z/7zip) by Igor Pavlov, which opens `.7z` and `.rar` files. It's under the GNU LGPL, with the unRAR restriction for some of its code. Its license is in the `7zip` folder of the Linux download and [on GitHub](https://github.com/ip7z/7zip/blob/main/DOC/License.txt). When running from source, install 7-Zip yourself to open those files.
+
+They also include [tkdnd](https://github.com/petasis/tkdnd) by George Petasis, from the [tkinterdnd2](https://github.com/Eliav2/tkinterdnd2) package, which lets you drop files on the window.

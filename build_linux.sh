@@ -15,7 +15,7 @@ rm -rf build "dist/$NAME" "dist/$NAME-linux.tar.gz" "dist/$NAME-$ARCH.AppImage"
 # These belong to the system's own libxcb, which isn't bundled. Copies from the build machine
 # would only make the app need a newer Linux.
 (cd "dist/$NAME/_internal" && rm -f libXau.so.* libXdmcp.so.* libbsd.so.* libmd.so.*)
-cp -r build/7zip "dist/$NAME/_internal/"
+cp -r build/7zip build/tkdnd "dist/$NAME/_internal/"
 cp README.md LICENSE "dist/$NAME/"
 tar -C dist --owner=0 --group=0 -czf "dist/$NAME-linux.tar.gz" "$NAME"
 
