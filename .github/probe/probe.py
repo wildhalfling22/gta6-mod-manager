@@ -68,8 +68,9 @@ try:
     tool(0); check(on() == [], ("all off", on())); tool(0); check(len(on()) == 5, ("back on", on()))
     # profile
     tool(1); d = win("Profiles"); b = [x for x in buttons(d)]; x0, y0, x1, y1 = area(d)
-    ent = min((x for x in b if x[1] > y0 + (y1 - y0) * .6), key=lambda x: (x[1], x[0])); click(*ent[:2]); keys("Two\r"); shot("profile"); key(27)
+    ent = min((x for x in b if x[1] > y0 + (y1 - y0) * .75), key=lambda x: (x[1], x[0])); click(*ent[:2]); keys("Two\r"); shot("profile"); key(27)
     st = json.loads((data / "state.json").read_text())["settings"]; check(list(st.get("profiles", {})) == ["Two"], st.get("profiles"))
+    tool(0); check(on() == [], "off before profile"); tool(1); key(13); d = win("Profiles"); click(*[x for x in buttons(d) if x[2]][0][:2]); time.sleep(1); check(len(on()) == 5, ("profile used", on()))
     # hunt, git is the broken one
     tool(2); d = win("Find the broken mod"); click(*[x for x in buttons(d) if x[2]][0][:2]); time.sleep(1)
     for i in range(9):
@@ -104,6 +105,10 @@ try:
     check({"One", "Two"} <= set(on()), ("dropped", on()))
     Path("C:/friend.json").write_text(json.dumps({"app": "GTA 6 Mod Manager", "format": 1, "mods": [{"repo": "letilav0/VISE"}, {"repo": "psf/requests"}]}))
     drag("C:\\friend.json"); d = win("Mods in this list"); time.sleep(1); shot("list"); check(bool(d), "list opened by dropping"); key(27)
+    # closed in the middle of a search
+    before = on(); tool(2); d = win("Find the broken mod"); click(*[x for x in buttons(d) if x[2]][0][:2]); time.sleep(1); check(on() == [], "search started")
+    subprocess.run(["taskkill", "/f", "/im", "GTA6ModManager.exe"]); time.sleep(2); subprocess.Popen([exe], cwd="C:\\"); main = win("GTA 6 Mod Manager", "Tk", 60); d = win("Find the broken mod"); time.sleep(2); shot("resumed")
+    b = buttons(d); low = max(x[1] for x in b); click(*sorted(x for x in b if abs(x[1] - low) < 6)[0][:2]); time.sleep(1.5); check(on() == before, ("put back after a crash", on()))
 except Exception:
     import traceback; traceback.print_exc(); BAD += 1; shot("crash")
 print((data / "log.txt").read_text()); subprocess.run(["taskkill", "/f", "/im", "GTA6ModManager.exe"]); sys.exit(BAD)
