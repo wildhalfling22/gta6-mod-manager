@@ -61,6 +61,10 @@ Run `./build_linux.sh`. It needs PyInstaller and [appimagetool](https://github.c
 
 The **Build** workflow in the **Actions** tab makes the Windows and Linux downloads. Press **Run workflow** to start it. If you own the repository, tick the release box to also put the files on the release for the current version. The release notes come from that version's section in [CHANGELOG.md](CHANGELOG.md).
 
+## Icons
+
+The app's icon is in the [icons](icons) folder as `.svg`, `.png` and `.ico`. The app and its builds draw the same icon from code, so changing these files doesn't change the app.
+
 ## Portable use
 
 Make a folder named `GTA6ModManager-data` next to the program before you first open it, and everything is saved there. Otherwise your data is kept in:
