@@ -2,7 +2,7 @@
 
 A desktop app for Windows and Linux that finds, installs and updates GTA 6 mods hosted on GitHub.
 
-![The main window, with a list of mods and the selected mod's release notes](docs/main.png)
+![The main window, with a list of mods and the selected mod's release notes](icons/main.png)
 
 ## Features
 
@@ -24,7 +24,7 @@ A desktop app for Windows and Linux that finds, installs and updates GTA 6 mods 
 
 The app only copies files. It never runs anything it downloads, apart from its own updates. **Play** only opens the launcher you picked.
 
-![The window that lists mods you already have and whether they need updates](docs/find-mods.png)
+![The window that lists mods you already have and whether they need updates](icons/find-mods.png)
 
 ## Download
 
@@ -63,7 +63,7 @@ The **Build** workflow in the **Actions** tab makes the Windows and Linux downlo
 
 ## Icons
 
-The app's icon is in the [icons](icons) folder as `.svg`, `.png` and `.ico`. The app and its builds draw the same icon from code, so changing these files doesn't change the app.
+The [icons](icons) folder holds the screenshots, a banner and the app's icon as `.svg`, `.png` and `.ico`. The app and its builds draw the same icon from code, so changing these files doesn't change the app.
 
 ## Portable use
 
