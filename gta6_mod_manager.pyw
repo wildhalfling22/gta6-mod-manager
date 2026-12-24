@@ -4545,6 +4545,8 @@ def run_gui(engine):
         ttk.Button(f, text="Close", command=d.destroy).pack(anchor="e", pady=(6, 0))
         t.bind("<Double-1>", lambda e: t.identify_row(e.y) and use_it())
         fill(engine.current_profile())
+        if not names:
+            root.after(200, lambda: box.winfo_exists() and box.focus_set())
         run_dialog(d)
 
     def checklist(parent, rows, columns, height=8):

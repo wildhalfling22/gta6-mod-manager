@@ -68,7 +68,7 @@ try:
     tool(0); check(on() == [], ("all off", on())); tool(0); check(len(on()) == 5, ("back on", on()))
     # profile
     tool(1); d = win("Profiles"); b = [x for x in buttons(d)]; x0, y0, x1, y1 = area(d)
-    ent = min((x for x in b if x[1] > y0 + (y1 - y0) * .75), key=lambda x: (x[1], x[0])); click(*ent[:2]); keys("Two\r"); shot("profile"); key(27)
+    ent = min((x for x in b if x[1] > y0 + (y1 - y0) * .75), key=lambda x: x[0]); click(*ent[:2]); keys("Two\r"); shot("profile"); key(27)
     st = json.loads((data / "state.json").read_text())["settings"]; check(list(st.get("profiles", {})) == ["Two"], st.get("profiles"))
     tool(0); check(on() == [], "off before profile"); tool(1); key(13); d = win("Profiles"); click(*[x for x in buttons(d) if x[2]][0][:2]); time.sleep(1); check(len(on()) == 5, ("profile used", on()))
     # hunt, git is the broken one
