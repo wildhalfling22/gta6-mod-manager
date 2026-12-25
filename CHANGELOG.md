@@ -2,6 +2,16 @@
 
 Each release on GitHub gets its notes from the section with its version number.
 
+## 0.40.0
+
+- **Several launchers.** Pick a launcher in the new bar on the left. Each one keeps its own mods, its own on and off switches and its own profiles, so you can have three mods on in VODKA and only two in Larp More Better. Press **+** to add a launcher. Your current launcher, mods and profiles carry over by themselves.
+- **A new look**, with a sunset banner, tabs, a searchable mod list, and filters for mods that are on or have updates.
+- Mods with an update have a **What's new** button that shows the release notes. Everything else for a mod is in its three-dot menu.
+- **Use the same mod on several launchers.** Press **Add mod** and pick from the mods another launcher has, or choose **Use on other launchers** in a mod's menu. The files and your settings for the mod are copied, so nothing is downloaded again.
+- **Launcher settings** has each launcher's name, icon, folders and what **Play** opens. You can also set **launch arguments** there. For games that open through Steam, set those in Steam.
+- New in **Settings**: what the app does after you press **Play**, which launcher it opens on, how often it checks for updates, installing mod updates automatically (off unless you turn it on), and the accent color.
+- **Find installed mods**, **Find the broken mod** and sharing your mod list are now in the **Tools** tab.
+
 ## 0.30.0
 
 - **Turn all off** turns off every mod with one press, for example when a game update breaks something. **Turn back on** brings back the ones that were on, and leaves the rest off.

@@ -2,14 +2,16 @@
 
 A desktop app for Windows and Linux that finds, installs and updates GTA 6 mods hosted on GitHub.
 
-![The main window, with a list of mods and the selected mod's release notes](docs/main.png)
+![The main window, with launchers on the left and the mods of the selected one](docs/main.png)
 
 ## Features
 
+- Switch between launchers in the sidebar. Each keeps its own mods, profiles and settings.
+- Use a mod you already have on your other launchers, without downloading it again.
 - Add a mod by pasting its GitHub link, then install, update, roll back, disable or uninstall it.
 - Install mods you downloaded yourself from a `.zip`, `.7z`, `.rar` or other packed file, loose files or a folder.
 - Find mods you already have installed and check whether they need updates.
-- Check for updates every half hour and when you come back to the window.
+- Check for updates every half hour, once a day or when the app opens, and install them automatically if you want.
 - Update a mod by hand if you prefer. The app compares its files with the mod's releases and notices the new version by itself.
 - Skip an update you don't want, and bring it back later if you change your mind.
 - Sort files into the launcher's root, `mods`, `plugins` and `scripts` folders, including launchers that use `bin/mods` and similar. You can choose where each file goes.
@@ -17,9 +19,10 @@ A desktop app for Windows and Linux that finds, installs and updates GTA 6 mods 
 - Save sets of mods as profiles and switch between them.
 - Find the mod that crashes your game. The app turns off part of your mods at a time and asks whether it's fixed.
 - Share your mod list as a small file, so a friend can install the same GitHub mods.
-- Start your launcher with **Play**, which tells you first if mods have updates.
+- Start your launcher with **Play**, with launch arguments if you need them. It tells you first if mods have updates.
 - Drop files on the window to add them.
 - Read each mod's release notes in the app.
+- Pick an accent color.
 - Update the app itself with one click when there's a new release.
 
 The app only copies files. It never runs anything it downloads, apart from its own updates. **Play** only opens the launcher you picked.
@@ -31,7 +34,7 @@ The app only copies files. It never runs anything it downloads, apart from its o
 Get the latest version from the [Releases page](../../releases).
 
 - **Windows:** `GTA6ModManager.exe`. Put it anywhere and double-click it.
-- **Linux:** `GTA6ModManager-x86_64.AppImage`. Make it executable and open it. **Settings > Add to app menu** adds it to your app launcher. If your system can't open AppImages, extract `GTA6ModManager-linux.tar.gz` and run `GTA6ModManager` inside it.
+- **Linux:** `GTA6ModManager-x86_64.AppImage`. Make it executable and open it. **Settings > App menu** adds it to your app launcher. If your system can't open AppImages, extract `GTA6ModManager-linux.tar.gz` and run `GTA6ModManager` inside it.
 
 Both Linux downloads are for 64-bit Intel and AMD PCs.
 
@@ -41,7 +44,7 @@ You need Python 3.9 or newer with Tk. There is nothing else to install. To also 
 
     python gta6_mod_manager.pyw
 
-On first start, pick your launcher's main folder.
+On first start, pick your launcher's main folder. Press **+** in the sidebar to add more launchers.
 
 ## Build it yourself
 
