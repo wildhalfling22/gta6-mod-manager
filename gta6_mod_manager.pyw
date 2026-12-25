@@ -6028,7 +6028,7 @@ def run_gui(library):
             if picked := pick_files(root, "Choose your launcher", fields["game"].get()):
                 fields["launcher"].set(os.path.normpath(picked[0]))
         ttk.Button(row, text="Browse", style="Card.TButton", command=find_program).pack(side="left", padx=(px(8), 0))
-        _, args_box = field(right, "Launch arguments (optional, such as -windowed)", fields["args"])
+        _, args_box = field(right, "Launch arguments (optional, such as --skip-launcher --play)", fields["args"])
         args_hint = ttk.Label(card, style="Meta.TLabel", wraplength=px(700), justify="left",
                               text="Play opens a web or Steam address, which can't take launch arguments from here. In Steam, "
                                    "right-click the game, choose Properties and set them under Launch options.")
