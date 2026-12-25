@@ -53,6 +53,29 @@ jobs:
           }
           "The app's window never appeared."
           exit 1
+      - name: Scan it with Microsoft Defender
+        # Stops a release that Windows would delete from people's PCs. A clean result here isn't a
+        # promise: Defender can judge a file differently on someone's own PC.
+        shell: pwsh
+        run: |
+          $mp = (Get-ChildItem "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" |
+            Sort-Object LastWriteTime | Select-Object -Last 1).FullName
+          if (-not $mp) { $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" }
+          & $mp -SignatureUpdate
+          # The harmless test file every antivirus finds. It shows whether the scan works at all.
+          $test = "$env:RUNNER_TEMP\eicar.txt"
+          [IO.File]::WriteAllText($test, 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' + 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*')
+          & $mp -Scan -ScanType 3 -File $test -DisableRemediation
+          if ($LASTEXITCODE -ne 2) {
+            "::warning::Microsoft Defender didn't work on this machine, so the app wasn't scanned."
+            exit 0
+          }
+          & $mp -Scan -ScanType 3 -File "$PWD\dist\GTA6ModManager.exe" -DisableRemediation
+          if ($LASTEXITCODE -ne 0) {
+            "::error::Microsoft Defender flagged GTA6ModManager.exe or couldn't scan it. The lines above say why."
+            exit 1
+          }
+          "SHA-256: $((Get-FileHash dist\GTA6ModManager.exe).Hash)"
       - uses: actions/upload-artifact@v7
         with:
           name: windows
