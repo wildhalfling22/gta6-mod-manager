@@ -2,6 +2,12 @@
 
 Each release on GitHub gets its notes from the section with its version number.
 
+## 0.40.1
+
+- **Turn off single files in a mod.** Mods with more than one .dll, .asi or script file have a new button, such as **3 files**. Press it to turn files on or off without turning off the whole mod. Files you turn off stay off when the mod updates. If a new version renames a file, that file starts out on.
+- **You can see what your mouse is on.** Mods, tabs, buttons and launchers light up when you point at them.
+- The example for launch arguments is now `--skip-launcher --play`.
+
 ## 0.40.0
 
 - **Several launchers.** Pick a launcher in the new bar on the left. Each one keeps its own mods, its own on and off switches and its own profiles, so you can have three mods on in VODKA and only two in Larp More Better. Press **+** to add a launcher. Your current launcher, mods and profiles carry over by themselves.
