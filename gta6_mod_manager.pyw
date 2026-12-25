@@ -40,9 +40,10 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 APP = "GTA 6 Mod Manager"
-VERSION = "0.40.0"
+VERSION = "0.40.1"
 HOME_REPO = "wildhalfling22/gta6-mod-manager"     # where the app's own releases are
 API = "https://api.github.com"
 LOG = logging.getLogger("gta6-mod-manager")
@@ -1005,6 +1006,22 @@ def switchable(f):
     return Path(f["path"]).suffix.lower() not in CONFIG_EXT
 
 
+def choosable(f):
+    """Can this file be turned off without the rest of its mod?"""
+    return Path(f["path"]).suffix.lower() in PLUGIN_EXT | SCRIPT_EXT | {".dll"}
+
+
+def file_off(f):
+    """Did the user turn off just this file? Not any more if something else gave it its normal name back."""
+    return bool(f.get("off")) and (off(f["path"]).is_file() or not Path(f["path"]).is_file())
+
+
+def place(mod, f):
+    """Where a mod's own file is now. While it's off, its normal name can hold the file it replaced."""
+    parked = off(f["path"])
+    return parked if (not mod["enabled"] or f.get("off")) and switchable(f) and parked.is_file() else actual(f["path"])
+
+
 def norm(path):
     return os.path.normcase(os.path.abspath(path))
 
@@ -1175,7 +1192,8 @@ class Engine:
         def there(f):
             # While a mod is off, the normal name can hold the file it replaced.
             path = Path(f["path"])
-            return off(path).is_file() or path.is_file() and (mod["enabled"] or not f.get("original")) or any(
+            return off(path).is_file() or path.is_file() and (
+                mod["enabled"] and not f.get("off") or not f.get("original")) or any(
                 p.is_file() for p in (      # switched off by the launcher itself
                     path.parent / OFF / path.name, path.parent / "disabled" / path.name, Path(f"{path}.off")))
         lost = [f for f in files if not there(f)]
@@ -1282,7 +1300,7 @@ class Engine:
         for f in lost:
             old = Path(f["path"])
             same = [p for p in names.get(old.name.lower(), [])
-                    if actual(p) == (p if self.mods[repo]["enabled"] else off(p))
+                    if actual(p) == (p if self.mods[repo]["enabled"] and not f.get("off") else off(p))
                     and self.look(actual(p))["sha"] == f["sha"]]
             if len(same) == 1:
                 out[f["path"]] = str(same[0])
@@ -1301,7 +1319,7 @@ class Engine:
         if inst and self.gone(repo)[1] != inst.get("lost", inst.get("gone")):
             return True
         for f in inst["files"] if inst else []:
-            path = actual(f["path"])
+            path = place(self.mods[repo], f)
             old = self.cache["files"].get(norm(path))
             try:
                 st = path.stat()
@@ -1338,7 +1356,7 @@ class Engine:
     def _spot_changed(self, repo, mod, inst, releases, ctx):
         changed = {}
         for f in inst["files"]:
-            path = actual(f["path"])
+            path = place(mod, f)
             if switchable(f) and path.is_file() and (now := self.look(path))["sha"] != f["sha"]:
                 changed[Path(f["path"])] = now["sha"]
         key = [sorted((str(p), sha) for p, sha in changed.items()), [r["id"] for r in releases]]
@@ -1646,10 +1664,14 @@ class Engine:
                 if key in new_paths:
                     raise AppError(f"Two files in this mod would both become {dest.name}.")
                 new_paths.add(key)
-                was, exists = old_files.get(key), dest.is_file()
-                entry = {"path": str(dest), "sha": sha_file(src), "original": was and was.get("original")}
-                current = sha_file(dest) if exists else None
-                copy = save_copy(dest)
+                was = old_files.get(key)
+                left_off = bool(was and file_off(was))
+                spot = off(dest) if left_off else dest      # a file the user turned off stays off
+                exists = spot.is_file()
+                entry = {"path": str(dest), "sha": sha_file(src), "original": was and was.get("original"),
+                         **({"off": True} if left_off else {})}
+                current = sha_file(spot) if exists else None
+                copy = save_copy(spot)
                 if was and previous is not None and copy:
                     previous["files"].append(dict(was, saved=str(copy)))
                 if exists and dest.suffix.lower() in CONFIG_EXT and current != entry["sha"] \
@@ -1658,10 +1680,10 @@ class Engine:
                 else:
                     if exists and not was:      # replacing a file that isn't ours
                         entry["original"] = str(copy)
-                    copy_into(src, dest)
+                    copy_into(src, spot)
                 record["files"].append(entry)
             for key, f in old_files.items():    # files the new version dropped
-                path = Path(f["path"])
+                path = off(f["path"]) if file_off(f) else Path(f["path"])
                 if key in new_paths or not path.is_file():
                     continue
                 if path.suffix.lower() in CONFIG_EXT and sha_file(path) != f["sha"]:
@@ -1709,7 +1731,9 @@ class Engine:
 
     def _remove_file(self, f):
         path = Path(f["path"])
-        if f.get("original") and Path(f["original"]).is_file():
+        if file_off(f):
+            path = off(path)        # the file it replaced is back already
+        elif f.get("original") and Path(f["original"]).is_file():
             copy_into(f["original"], path)
             return
         path.unlink(missing_ok=True)
@@ -1776,7 +1800,7 @@ class Engine:
         for f in mod["installed"]["files"]:
             if f["path"] not in moves:
                 continue
-            dest, parked = Path(moves[f["path"]]), not mod["enabled"] and switchable(f)
+            dest, parked = Path(moves[f["path"]]), switchable(f) and (not mod["enabled"] or file_off(f))
             src, to = (off(f["path"]), off(dest)) if parked else (Path(f["path"]), dest)
             if self.owner_of(dest, but=repo):
                 raise AppError(f"{dest.name} is already there from another mod.")
@@ -1858,7 +1882,7 @@ class Engine:
         inst, items, notes = theirs["installed"], [], {}
         for f in inst["files"] if inst else []:
             path = Path(f["path"])
-            src = off(path) if not theirs["enabled"] and switchable(f) else path
+            src = off(path) if switchable(f) and (not theirs["enabled"] or file_off(f)) else path
             if not src.is_file():
                 if f.get("loose") or path.suffix.lower() in CONFIG_EXT:
                     continue
@@ -1910,18 +1934,22 @@ class Engine:
             keep = {norm(f["path"]) for f in prev["files"]}
             try:
                 current = {norm(f["path"]): f for f in cur["files"]}
+                still_off = set()
                 for f in prev["files"]:
                     now = current.get(norm(f["path"]))
+                    if file_off(now or f):
+                        still_off.add(f["path"])
                     if not (now and self._edited(now)):
-                        copy_into(f["saved"], f["path"])
+                        copy_into(f["saved"], off(f["path"]) if f["path"] in still_off else f["path"])
                 for f in cur["files"]:
-                    path = Path(f["path"])
-                    if norm(path) not in keep and path.is_file() and not self._edited(f):
+                    path = off(f["path"]) if file_off(f) else Path(f["path"])
+                    if norm(f["path"]) not in keep and path.is_file() and not self._edited(f):
                         self._remove_file(f)
             except OSError as e:
                 raise AppError(f"Couldn't finish rolling back. Close the game and try again.\n{e}") from None
-            mod.update(installed=dict(prev, files=[{k: v for k, v in f.items() if k != "saved"}
-                                                   for f in prev["files"]]),
+            mod.update(installed=dict(prev, files=[
+                {**{k: v for k, v in f.items() if k not in ("saved", "off")},
+                 **({"off": True} if f["path"] in still_off else {})} for f in prev["files"]]),
                        previous=None, skip=cur["id"])
             if is_local(repo):      # there's no newer version to skip, only this file
                 mod.update(latest=dict(mod["latest"], id=prev["id"], label=prev["label"], date=prev["date"]), skip=None)
@@ -1959,33 +1987,61 @@ class Engine:
                                "If you installed it yourself, press Find installed mods first.")
             if mod["enabled"] == on:
                 return "Nothing to change."
-            pairs = []
-            for f in files:
-                src, dest = (off(f["path"]), Path(f["path"])) if on else (Path(f["path"]), off(f["path"]))
-                if on and (other := self.owner_of(dest, but=repo)):
-                    raise AppError(f"{dest.name} is now used by {title_of(other)}.")
-                if src.is_file():
-                    if dest.exists() and not (on and f.get("original")):
-                        raise AppError(f"{dest.name} already exists. Move or delete it, then try again.")
-                    pairs.append((src, dest))
-            done = []
-            try:
-                for src, dest in pairs:
-                    os.replace(src, dest)
-                    done.append((src, dest))
-                for f in files if not on else []:
-                    if f.get("original"):
-                        copy_into(f["original"], f["path"])
-            except OSError:
-                for src, dest in reversed(done):
-                    try:
-                        os.replace(dest, src)
-                    except OSError:
-                        pass
-                raise AppError("Couldn't rename the mod's files. Close the game and try again.") from None
+            self._rename(repo, [f for f in files if not file_off(f)], on)
             mod["enabled"] = on
             self.save()
             return f"{title_of(repo)} {'enabled' if on else 'disabled'}."
+
+    def _rename(self, repo, files, on):
+        """Give files their normal names back, or put .disabled behind them. All of them or none."""
+        pairs = []
+        for f in files:
+            src, dest = (off(f["path"]), Path(f["path"])) if on else (Path(f["path"]), off(f["path"]))
+            if on and (other := self.owner_of(dest, but=repo)):
+                raise AppError(f"{dest.name} is now used by {title_of(other)}.")
+            if src.is_file():
+                if dest.exists() and not (on and f.get("original")):
+                    raise AppError(f"{dest.name} already exists. Move or delete it, then try again.")
+                pairs.append((src, dest))
+        done = []
+        try:
+            for src, dest in pairs:
+                os.replace(src, dest)
+                done.append((src, dest))
+            for f in files if not on else []:
+                if f.get("original"):
+                    copy_into(f["original"], f["path"])
+        except OSError:
+            for src, dest in reversed(done):
+                try:
+                    os.replace(dest, src)
+                except OSError:
+                    pass
+            raise AppError("Couldn't rename the mod's files. Close the game and try again.") from None
+
+    def choices(self, repo):
+        """The files of a mod that can be turned off one by one. None if there's only one."""
+        inst = self.mods[repo]["installed"]
+        files = sorted((f for f in inst["files"] if choosable(f)), key=lambda f: (
+            [int(x) if x.isdigit() else x for x in re.split(r"([0-9]+)", Path(f["path"]).name.lower())],
+            f["path"])) if inst else []
+        return files if len(files) > 1 else []
+
+    def set_file(self, repo, path, on):
+        """Turn one file of a mod on or off. If the whole mod is off, this counts from when it's on again."""
+        with self.lock:
+            mod = self.mods[repo]
+            f = next((f for f in self.choices(repo) if f["path"] == path), None)
+            if not f:
+                raise AppError("That file isn't part of the mod any more.")
+            if mod["enabled"] and file_off(f) == on:
+                self._rename(repo, [f], on)
+            if on:
+                f.pop("off", None)
+            else:
+                f["off"] = True
+            self.save()
+            return f"{Path(path).name} in {title_of(repo)} is {'on' if on else 'off'}."
 
     # many mods at once
     def can_switch(self, repo):
@@ -2766,8 +2822,8 @@ class Engine:
                 raise AppError("Check for updates first.")
             files = []
             for f in mod["installed"]["files"] if mod["installed"] else []:
-                if actual(f["path"]).is_file():     # the user replaced these, so note them afresh
-                    files.append(dict(f, sha=sha_file(actual(f["path"]))) if switchable(f) else f)
+                if (now := place(mod, f)).is_file():    # the user replaced these, so note them afresh
+                    files.append(dict(f, sha=sha_file(now)) if switchable(f) else f)
             mod.update(previous=None, skip=None, fetched=None, installed={
                 "id": latest["id"], "label": latest["label"], "date": latest["date"],
                 "asset_id": None, "adopted": True, "files": files})
@@ -3869,7 +3925,7 @@ def run_gui(library):
             return "#%02x%02x%02x" % mix(back, front, share)
         c, white, black = rgb(color), (255, 255, 255), (0, 0, 0)
         light = .299 * c[0] + .587 * c[1] + .114 * c[2]
-        tone.update(main=color, hover=shade(c, white, .16), press=shade(c, black, .12),
+        tone.update(main=color, hover=shade(c, white, .24), press=shade(c, black, .12),
                     ink=shade(c, black, .84) if light > 105 else "#ffffff", ring=shade(c, white, .7),
                     text=shade(c, white, max(.35, min(.8, (190 - light) / (256 - light)))))
     set_tone(library.prefs["accent"] or ACCENTS[0])
@@ -4002,11 +4058,11 @@ def run_gui(library):
                          border=rad, padding=0, sticky="nsew", width=size, height=size)
     for prefix, back in (("", BG), ("Card.", PANEL)):
         skin(prefix + "Soft.bg", lambda: {"": (FIELD, LINE), "disabled": ("#17132a", "#2a2445"), "pressed": (SEL, LINE),
-                                          "active": ("#282148", "#5a4d85"), "focus": (FIELD, "#8f7fc4")}, back)
+                                          "active": ("#352d5c", "#8f80c8"), "focus": (FIELD, "#8f7fc4")}, back)
         skin(prefix + "Main.bg", lambda: {"": (tone["main"],), "disabled": ("#2a2445",), "pressed": (tone["press"],),
                                           "active": (tone["hover"],), "focus": (tone["main"], tone["ring"])}, back)
-    skin("Chip.bg", lambda: {"": (BG,), "pressed": (SEL,), "active": (PANEL,), "focus": (BG, LINE)})
-    skin("ChipOn.bg", lambda: {"": (SEL,), "focus": (SEL, "#8f7fc4")})
+    skin("Chip.bg", lambda: {"": (BG,), "pressed": (SEL,), "active": ("#2a2349",), "focus": (BG, LINE)})
+    skin("ChipOn.bg", lambda: {"": (SEL,), "active": ("#3d3468",), "focus": (SEL, "#8f7fc4")})
     skin("Field.bg", lambda: {"": (FIELD, LINE), "disabled": ("#17132a", "#2a2445"), "focus": (FIELD, "#8f7fc4")}, wide=500)
     skin("CardField.bg", lambda: {"": (FIELD, LINE), "disabled": ("#1b1730", "#2a2445"), "focus": (FIELD, "#8f7fc4")}, PANEL, 500)
     skin("Card.bg", lambda: {"": (PANEL,)}, wide=640, tall=640)
@@ -4224,6 +4280,13 @@ def run_gui(library):
             small = 2 * int(r) + 4
             picture(key, rounded(min(w, small), min(h, small), r, fill, edge, wide=w, tall=h))
         return pictures[key]
+
+    def blank(w, h):
+        """Nothing, for a picture that only shows while the mouse is on it."""
+        key = f"blank-{w}-{h}"
+        if key not in pictures:
+            pictures[key] = tk.PhotoImage(master=root, width=max(1, int(w)), height=max(1, int(h)))
+        return pictures[key]
     measures = {f: tkfont.Font(root=root, font=f) for f in (font, bold)}
 
     def fit(text, face, width):
@@ -4236,6 +4299,12 @@ def run_gui(library):
             mid = (low + high + 1) // 2
             low, high = (mid, high) if measure.measure(text[:mid].rstrip() + "\u2026") <= width else (low, mid - 1)
         return text[:low].rstrip() + "\u2026" if low else ""
+
+    def under_mouse():
+        try:
+            return root.winfo_containing(*root.winfo_pointerxy())
+        except (KeyError, tk.TclError):     # a menu or a combobox list
+            return None
 
     class Board:
         """A canvas with things to click on."""
@@ -4262,6 +4331,12 @@ def run_gui(library):
 
         def move(self, event):
             self.point(self.find(event))
+
+        def again(self):
+            """Light up what's under the mouse after drawing everything anew."""
+            x, y = self.c.winfo_pointerxy()
+            if under_mouse() is self.c:
+                self.point(self.find(SimpleNamespace(x=x - self.c.winfo_rootx(), y=y - self.c.winfo_rooty())))
 
         def point(self, spot):
             if spot is self.over:
@@ -4295,7 +4370,7 @@ def run_gui(library):
             extra = sum(px(20) for i in (icon, after) if i)
             w, h = max(w, measures[face].measure(text) + 2 * px(14) + extra), px(h)
             x = x - w if right else x
-            look = ((tone["main"],), (tone["hover"],)) if main else ((FIELD, LINE), ("#2b2450", "#6a5c99"))
+            look = ((tone["main"],), (tone["hover"],)) if main else ((FIELD, LINE), ("#352d5c", "#8f80c8"))
             if not on:
                 look = (("#2a2445",) if main else ("#17132a", "#2a2445"),) * 2
             normal, hover = (pill(w, h, 8 * k, *colors) for colors in look)
@@ -4434,6 +4509,9 @@ def run_gui(library):
         for key in keys[rail_top[0]:rail_top[0] + room] + [None]:
             if key:
                 here = library.engines[key] is engine and not at["settings"]
+                edge = px(3)
+                lit = blank(n + 2 * edge, n + 2 * edge), pill(n + 2 * edge, n + 2 * edge, 15 * k, "#8f80c8")
+                around = c.create_image(x - edge, y - edge, image=lit[0], anchor="nw")
                 draw_tile(rail, key, x, y, n, here)
                 if here:
                     c.create_image(0, y + n // 2, image=pill(px(4), px(28), 2 * k, tone["main"]), anchor="w")
@@ -4441,16 +4519,16 @@ def run_gui(library):
                 if waiting and not here:
                     c.create_image(x + n - px(2), y + px(2), image=pill(px(12), px(12), 6 * k, tone["main"], RAIL))
                 name = library.engines[key].name
-                rail.spot((x, y, x + n, y + n), lambda key=key: go_to(key), tip=name + (
+                rail.spot((x, y, x + n, y + n), lambda key=key: go_to(key), around, *lit, tip=name + (
                     f"  \u00b7  {waiting} update{'s' * (waiting != 1)}" if waiting else ""))
             else:
-                look = pill(n, n, 13 * k, RAIL, LINE), pill(n, n, 13 * k, PANEL, "#6a5c99")
+                look = pill(n, n, 13 * k, RAIL, LINE), pill(n, n, 13 * k, "#352d5c", "#8f80c8")
                 item = c.create_image(x, y, image=look[0], anchor="nw")
                 c.create_image(x + n // 2, y + n // 2, image=glyph("plus", MUTED, 17))
                 rail.spot((x, y, x + n, y + n), lambda: add_launcher(), item, *look, "Add launcher")
             y += step
         y = c.winfo_height() - px(60)
-        look = [pill(n, n, 13 * k, SEL if at["settings"] else RAIL), pill(n, n, 13 * k, PANEL)]
+        look = [pill(n, n, 13 * k, SEL if at["settings"] else RAIL), pill(n, n, 13 * k, "#352d5c", "#8f80c8")]
         item = c.create_image(x, y, image=look[0], anchor="nw")
         c.create_image(x + n // 2, y + n // 2, image=glyph("sliders", tone["text"] if at["settings"] else MUTED, 20))
         rail.spot((x, y, x + n, y + n), lambda: show_settings(), item, *look, "Settings")
@@ -4497,10 +4575,13 @@ def run_gui(library):
             here = tab == at["tab"]
             face = bold if here else font
             wide = measures[face].measure(tab)
+            size = wide + px(20), px(30)
+            lit = blank(*size), pill(*size, 8 * k, "#3a2b59")
+            item = c.create_image(x - px(10), h - px(43), image=lit[0], anchor="nw")
             c.create_text(x, h - px(28), text=tab, font=face, fill="#ffffff" if here else "#ddd4ee", anchor="w")
             if here:
                 c.create_rectangle(x, h - px(3), x + wide, h, fill=tone["main"], width=0)
-            banner.spot((x - px(12), h - px(46), x + wide + px(12), h), lambda tab=tab: show_tab(tab))
+            banner.spot((x - px(12), h - px(46), x + wide + px(12), h), lambda tab=tab: show_tab(tab), item, *lit)
             x += wide + px(26)
 
     def resized(_):
@@ -4588,7 +4669,7 @@ def run_gui(library):
     under.pack(fill="both", expand=True, padx=px(6))
     table = Board(under, bg=PANEL, height=1, width=1, yscrollincrement=px(25), takefocus=1)
     scroll = ttk.Scrollbar(under, command=table.c.yview)
-    table.c.configure(yscrollcommand=scroll.set)
+    table.c.configure(yscrollcommand=lambda *share: (scroll.set(*share), light_row(), place_files()))
     table.c.pack(side="left", fill="both", expand=True)
     wheels.append((under, table.c))
     chosen, rows, ROW = [None], [], px(50)
@@ -4622,13 +4703,117 @@ def run_gui(library):
         return f"{old} \u2192 {new}" if old and new and old != new and code in (
             "update", "unsure", "got", "skipped") else old or new or "-"
 
+    lit_row = {"item": None}
+    files_of = {"repo": None, "was": None, "box": None, "board": None, "side": None}      # the open files list
+
+    def light_row(_=None):
+        """Highlight the row under the mouse, or the one whose files are open."""
+        if not lit_row["item"]:
+            return
+        i = rows.index(files_of["repo"]) if files_of["repo"] in rows else -1
+        if i < 0 and under_mouse() is table.c:
+            i = int(table.c.canvasy(table.c.winfo_pointery() - table.c.winfo_rooty())) // ROW
+        shown = 0 <= i < len(rows)
+        if shown:
+            table.c.coords(lit_row["item"], 0, i * ROW + 1, table.c.winfo_width(), (i + 1) * ROW)
+        table.c.itemconfigure(lit_row["item"], state="normal" if shown else "hidden")
+
+    def close_files():
+        if files_of["box"]:
+            files_of["box"].destroy()
+            files_of.update(repo=None, box=None, board=None, side=None)
+            light_row()
+
+    def open_files(repo):
+        if files_of["was"] == repo:     # this click just closed it
+            return
+        close_files()
+        box = tk.Frame(root, bg="#5a4d85", padx=1, pady=1)
+        board = Board(box, bg="#2a2349", width=1, height=1, yscrollincrement=px(20))
+        side = ttk.Scrollbar(box, command=board.c.yview)
+        board.c.configure(yscrollcommand=side.set)
+        board.c.pack(side="left", fill="both", expand=True)
+        wheels[:] = [x for x in wheels if x[0].winfo_exists()] + [(box, board.c)]
+        files_of.update(repo=repo, box=box, board=board, side=side)
+        choose(repo, False)
+
+    def draw_files():
+        """Fill the open files list, or close it if its mod isn't on screen any more."""
+        repo, board = files_of["repo"], files_of["board"]
+        files = engine.choices(repo) if repo in rows else []
+        if not files:
+            close_files()
+            return
+        names = [Path(f["path"]).name for f in files]
+        names = [n if names.count(n) == 1 else f"{Path(f['path']).parent.name}/{n}" for f, n in zip(files, names)]
+        pad, high = px(7), px(40)
+        wide = min(px(460), max(px(250), max(map(measures[font].measure, names)) + px(82)))
+        note = "" if engine.mods[repo]["enabled"] else "The whole mod is off. These count once it's on."
+        if note:
+            wide = max(wide, measures[font].measure(note) + px(36))
+        c = board.c
+        board.clear()
+        for i, (f, name) in enumerate(zip(files, names)):
+            y, on, size = pad + i * high, not file_off(f), (wide - 2 * pad, high)
+            look = blank(*size), pill(*size, 8 * k, "#372f5c")
+            item = c.create_image(pad, y, image=look[0], anchor="nw")
+            c.create_image(pad + px(10), y + high // 2, image=pictures["switch-on" if on else "switch-off"], anchor="w")
+            c.create_text(pad + px(58), y + high // 2, text=fit(name, font, wide - px(82)), font=font,
+                          fill=TEXT if on else MUTED, anchor="w")
+            board.spot((pad, y, wide - pad, y + high), lambda f=f, on=on: still_busy() or background(
+                lambda: engine.set_file(repo, f["path"], not on), say), item, *look)
+        tall = 2 * pad + len(files) * high
+        if note:
+            c.create_text(pad + px(10), tall + px(6), text=note, font=font, fill=MUTED, anchor="w")
+            tall += px(24)
+        c.configure(scrollregion=(0, 0, wide, tall))
+        files_of["size"] = wide, tall
+        place_files()
+        board.again()
+
+    def place_files():
+        """Put the files list under its row, or above it if there's more room there."""
+        box, repo = files_of["box"], files_of["repo"]
+        if not box or "size" not in files_of or repo not in rows:
+            return
+        c, (wide, tall) = table.c, files_of["size"]
+        y = rows.index(repo) * ROW - int(c.canvasy(0))
+        if not -ROW // 2 < y < c.winfo_height() - ROW // 2:     # scrolled away
+            root.after_idle(close_files)
+            return
+        x, top = c.winfo_rootx() - root.winfo_rootx() + files_of["x"], c.winfo_rooty() - root.winfo_rooty() + y
+        below, above = root.winfo_height() - top - ROW + px(4) - px(10), top - px(6)
+        room = below if tall + 2 <= below or below >= above else above
+        h = min(tall + 2, room, px(420))
+        if tall + 2 > h:
+            files_of["side"].pack(side="right", fill="y", before=files_of["board"].c)
+            wide += px(12)
+        else:
+            files_of["side"].pack_forget()
+        box.place(x=min(x, root.winfo_width() - wide - px(10)), y=top + ROW - px(4) if room == below else top + px(4) - h,
+                  width=wide + 2, height=h)
+        box.lift()
+
+    def clicked(event):
+        """A click anywhere else closes the files list."""
+        box = files_of["box"]
+        inside = box and (str(event.widget) + ".").startswith(str(box) + ".")
+        files_of["was"] = files_of["repo"] if box and not inside else None
+        if not inside:
+            close_files()
+    for event in ("<Button-1>", "<Button-3>"):
+        root.bind_all(event, clicked, add="+")
+    root.bind("<Escape>", lambda e: close_files(), add="+")
+
     def draw_list(_=None):
+        lit_row["item"] = None
         table.clear()
         c, w = table.c, table.c.winfo_width()
         rows[:] = listed()
         if chosen[0] not in rows:
             chosen[0] = None
-        name_x, name_w = px(66), max(px(150), int(w * .25))
+        choices = {r: files for r in rows if (files := engine.choices(r))}
+        name_x, name_w = px(66), max(px(150), int(w * (.31 if choices else .25)))
         version_x = name_x + name_w + px(12)
         version_w = max(px(110), int(w * .16))
         state_x = version_x + version_w + px(12)
@@ -4640,6 +4825,7 @@ def run_gui(library):
             scroll.pack_forget()
             c.yview_moveto(0)
         if not rows:
+            close_files()
             lines = ("No mods match", "Try another search or filter.") if engine.mods else (
                 "No mods yet", "Press Add mod to get one from GitHub" + (", from another launcher" if len(library.launchers) > 1 else "")
                 + " or from your PC.\nYou can also drop files on this window.\n\nAlready have mods in this launcher? "
@@ -4650,23 +4836,36 @@ def run_gui(library):
         for x, text in ((px(16), "On"), (name_x, "Mod"), (version_x, "Version"), (state_x, "Status")):
             heads.create_text(x, px(17), text=text, font=(family, 9), fill=MUTED, anchor="w")
         still = busy["n"] or engine.settings.get("hunt")
+        if chosen[0]:
+            y = rows.index(chosen[0]) * ROW
+            c.create_rectangle(0, y, w, y + ROW, fill="#262044", width=0)
+        files_w = max((measures[font].measure(f"{len(files)} of {len(files)} files") for files in choices.values()),
+                      default=0) + px(48)       # the same for every mod, so they line up
+        lit_row["item"] = c.create_rectangle(0, 0, 0, 0, fill="#302950", width=0, state="hidden")
         for i, r in enumerate(rows):
             m, (code, text), y = engine.mods[r], engine.status(r), i * ROW
             mid = y + ROW // 2
-            if r == chosen[0]:
-                c.create_rectangle(0, y, w, y + ROW, fill="#262044", width=0)
-            elif i and rows[i - 1] != chosen[0]:
+            if i and r != chosen[0] and rows[i - 1] != chosen[0]:
                 c.create_line(px(12), y, w - px(12), y, fill="#2c2549")
             can = engine.can_switch(r)
             on = can and m["enabled"]
             c.create_image(px(16), mid, image=pictures["switch-on" if on else "switch-off" if can else "switch-dim"], anchor="w")
             if can:
                 table.spot((px(8), y, px(58), y + ROW), lambda r=r: act(r, toggle))
-            c.create_text(name_x, mid, text=fit(title_of(r).split("/")[-1], bold, name_w), font=bold,
+            room = name_w
+            if r in choices:
+                files = choices[r]
+                count = sum(not file_off(f) for f in files)
+                label = f"{len(files)} files" if count == len(files) else f"{count} of {len(files)} files"
+                left = table.button(name_x + name_w, mid - px(15), label, lambda r=r: open_files(r), h=30, after="down",
+                                    right=True, w=files_w)
+                files_of["x"] = left
+                room = left - name_x - px(10)
+            c.create_text(name_x, mid, text=fit(title_of(r).split("/")[-1], bold, room), font=bold,
                           fill=TEXT if on or not can else MUTED, anchor="w")
             c.create_text(version_x, mid, text=fit(version_of(r, code), font, version_w), font=font, fill=MUTED, anchor="w")
             # buttons from the right
-            x, look = w - px(12), (pill(px(28), px(28), 7 * k, "#262044" if r == chosen[0] else PANEL), pill(px(28), px(28), 7 * k, LINE))
+            x, look = w - px(12), (blank(px(28), px(28)), pill(px(28), px(28), 7 * k, "#51477a"))
             item = c.create_image(x, mid, image=look[0], anchor="e")
             c.create_image(x - px(14), mid, image=glyph("dots", MUTED, 18))
             table.spot((x - px(28), mid - px(14), x, mid + px(14)), lambda r=r, x=x, y=mid: (choose(r, False), more_menu(
@@ -4680,6 +4879,10 @@ def run_gui(library):
             text = {"off": "Off"}.get(code, text.replace(" (disabled)", ", off"))
             c.create_text(state_x, mid, text=fit(text, font, x - state_x - px(4)), font=font, anchor="w",
                           fill=MUTED if code in ("off", "ok", "unknown", "skipped") else COLORS[code])
+        if files_of["repo"]:
+            draw_files()
+        light_row()
+        table.again()
 
     def act(repo, what):
         """Do something with one mod from its row."""
@@ -4702,6 +4905,8 @@ def run_gui(library):
             choose(rows[max(0, min(len(rows) - 1, at_row))])
         return "break"
     table.c.bind("<Button-1>", row_click, add="+")
+    table.c.bind("<Motion>", light_row, add="+")
+    table.c.bind("<Leave>", light_row, add="+")
     table.c.bind("<Button-3>", lambda e: row_click(e, True))
     table.c.bind("<Double-1>", lambda e: selected() and not table.find(e) and notes_dialog(selected()))
     for key, step in (("Up", -1), ("Down", 1), ("Prior", -6), ("Next", 6)):

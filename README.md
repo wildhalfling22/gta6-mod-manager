@@ -16,6 +16,7 @@ A desktop app for Windows and Linux that finds, installs and updates GTA 6 mods 
 - Skip an update you don't want, and bring it back later if you change your mind.
 - Sort files into the launcher's root, `mods`, `plugins` and `scripts` folders, including launchers that use `bin/mods` and similar. You can choose where each file goes.
 - Turn all mods off with one button and back on again. Mods that were off before stay off.
+- Turn off single `.dll`, `.asi` or script files in a mod and keep the rest of it on.
 - Save sets of mods as profiles and switch between them.
 - Find the mod that crashes your game. The app turns off part of your mods at a time and asks whether it's fixed.
 - Share your mod list as a small file, so a friend can install the same GitHub mods.
