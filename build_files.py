@@ -37,7 +37,9 @@ numbers = tuple(([int(x) for x in app["VERSION"].split(".")] + [0] * 4)[:4])
   ffi=FixedFileInfo(filevers={numbers}, prodvers={numbers}),
   kids=[
     StringFileInfo([StringTable("040904B0", [
+      StringStruct("CompanyName", "Wildhalfling22"),
       StringStruct("FileDescription", {app["APP"]!r}),
+      StringStruct("LegalCopyright", "MIT License, github.com/{app["HOME_REPO"]}"),
       StringStruct("ProductName", {app["APP"]!r}),
       StringStruct("FileVersion", {app["VERSION"]!r}),
       StringStruct("ProductVersion", {app["VERSION"]!r}),

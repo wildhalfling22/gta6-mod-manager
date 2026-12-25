@@ -38,6 +38,18 @@ Get the latest version from the [Releases page](../../releases).
 
 Both Linux downloads are for 64-bit Intel and AMD PCs.
 
+### If Windows says it's a virus
+
+Windows Security sometimes flags the `.exe` with a name that ends in `!ml`, such as `Trojan:Win32/Bearfoos.A!ml`. That ending means it was a guess by machine learning, not a match with a known virus. New apps without a paid signature, packed into one file the way this one is, get this more often.
+
+Don't turn your antivirus off. Check these first:
+
+1. Only download the app from the [Releases page](../../releases).
+2. Open PowerShell in the folder with the file and run `Get-FileHash GTA6ModManager.exe`. The result should match the `sha256` shown next to the file on the Releases page. If it doesn't, delete the file.
+3. If it matches, [send the file to Microsoft](https://www.microsoft.com/wdsi/filesubmission) as incorrectly detected, so they can check it and correct the detection.
+
+You can also [run the app from source](#run-from-source), which doesn't use the `.exe`.
+
 ## Run from source
 
 You need Python 3.9 or newer with Tk. There is nothing else to install. To also drop files on the window, install `tkinterdnd2` with pip.
