@@ -6,28 +6,44 @@ A desktop app for Windows and Linux that finds, installs and updates GTA 6 mods 
 
 ## Features
 
-- Switch between launchers in the sidebar. Each keeps its own mods, profiles and settings.
-- Use a mod you already have on your other launchers, without downloading it again.
-- Add a mod by pasting its GitHub link, then install, update, roll back, disable or uninstall it.
-- Install mods you downloaded yourself from a `.zip`, `.7z`, `.rar` or other packed file, loose files or a folder.
-- Find mods you already have installed and check whether they need updates.
-- Check for updates every half hour, once a day or when the app opens, and install them automatically if you want.
-- Update a mod by hand if you prefer. The app compares its files with the mod's releases and notices the new version by itself.
-- Skip an update you don't want, and bring it back later if you change your mind.
-- Sort files into the launcher's root, `mods`, `plugins` and `scripts` folders, including launchers that use `bin/mods` and similar. You can choose where each file goes.
-- Turn all mods off with one button and back on again. Mods that were off before stay off.
+**Launchers**
+
+- Switch between launchers in the sidebar. Each one keeps its own mods, its own on and off switches and its own profiles.
+- Use a mod you already have on your other launchers. Its files and your settings are copied, so nothing is downloaded again.
+- Give each launcher a name, an icon and launch arguments, and choose where its mods go. Launchers that use `bin/mods` and similar folders are recognized.
+- Press **Play** to start the launcher. It tells you first if mods have updates.
+
+**Mods**
+
+- Add a mod by pasting its GitHub link, or from a `.zip`, `.7z`, `.rar` or other packed file, loose files or a folder on your PC. You can also drop files on the window.
+- Turn mods on and off with a switch, or all of them with one button.
 - Save sets of mods as profiles and switch between them.
+- Roll back, reinstall, skip an update or uninstall from a mod's three-dot menu.
+
+**Updates**
+
+- Check for updates every half hour, once a day or when the app opens. The app can also install them by itself, which is off unless you turn it on.
+- Read what's new before you update a mod.
+- Update a mod by hand if you prefer. The app compares its files with the mod's releases and notices the new version by itself.
+- Update the app itself with one click when there's a new release.
+
+**Tools**
+
+- Find mods you already have installed and check whether they need updates.
 - Find the mod that crashes your game. The app turns off part of your mods at a time and asks whether it's fixed.
 - Share your mod list as a small file, so a friend can install the same GitHub mods.
-- Start your launcher with **Play**, with launch arguments if you need them. It tells you first if mods have updates.
-- Drop files on the window to add them.
-- Read each mod's release notes in the app.
-- Pick an accent color.
-- Update the app itself with one click when there's a new release.
 
 The app only copies files. It never runs anything it downloads, apart from its own updates. **Play** only opens the launcher you picked.
 
-![The window that lists mods you already have and whether they need updates](docs/find-mods.png)
+## Screenshots
+
+The mods in these pictures are made up.
+
+| What's new in an update | Adding mods from another launcher |
+| --- | --- |
+| ![The release notes of a mod with an update](docs/whats-new.png) | ![Picking mods that another launcher already has](docs/add-from-launcher.png) |
+| **Launcher settings** | **Finding mods you already have** |
+| ![A launcher's name, icon, folders and launch arguments](docs/launcher-settings.png) | ![The window that lists mods you already have and whether they need updates](docs/find-mods.png) |
 
 ## Download
 
@@ -45,6 +61,14 @@ You need Python 3.9 or newer with Tk. There is nothing else to install. To also 
     python gta6_mod_manager.pyw
 
 On first start, pick your launcher's main folder. Press **+** in the sidebar to add more launchers.
+
+## Several launchers
+
+Press **+** in the sidebar and pick the launcher's main folder. Then press **Add mod** to pick from the mods your other launchers have, or open **Tools** and use **Find installed mods**.
+
+Launch arguments are in the **Launcher settings** tab. If **Play** opens a `steam://` address, set them in Steam instead: right-click the game, choose **Properties** and fill in **Launch options**.
+
+Removing a launcher only takes it off the app. Its files stay, and its mods and profiles come back if you add the folder again.
 
 ## Build it yourself
 
